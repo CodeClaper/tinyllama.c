@@ -295,6 +295,8 @@ int main(int argc, char *argv[]) {
         double t_prefill = time_sec();
         bool ok = graph_execute(session, prompt_tokens, (u32)n_prompt, session->logits);
         if (!ok) fatal("Forward pass failed");
+        double prefill_dt = time_sec() - t_prefill;
+        double prompt_tok_s = prefill_dt > 0.0 ? (double)n_prompt / prefill_dt : 0.0;
 
         /* Sample first token. */
         u32 next_token = sample_token(session->logits, session->cfg.n_vocab, &session->sample,
@@ -343,7 +345,8 @@ int main(int argc, char *argv[]) {
         }
         double dt = time_sec() - t0;
         double tok_s = dt > 0.0 ? (double)n_gen / dt : 0.0;
-        printf("\n[%u tokens, %.1f tok/s, TTFT %.1f ms]\n", n_gen, tok_s, ttft_ms);
+        printf("\n[%u tokens, prompt %.1f tok/s, generation %.1f tok/s, TTFT %.1f ms]\n",
+               n_gen, prompt_tok_s, tok_s, ttft_ms);
     }
 
     printf("Bye.\n");
