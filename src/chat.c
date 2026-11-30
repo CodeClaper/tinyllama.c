@@ -311,7 +311,10 @@ int main(int argc, char *argv[]) {
         if (!session->no_think && v->think_start_id != (i32)VOCAB_ID_NONE &&
             next_token != (u32)v->eos_id) {
             in_think = true;
-            fputs("\033[2m<think>\n", stdout);
+            char marker[64];
+            int mlen = vocab_think_start_text(v, marker, (int)sizeof(marker));
+            fputs("\033[2m", stdout);
+            fwrite(marker, 1, (size_t)mlen, stdout);
             fflush(stdout);
         }
         for (u32 i = 0; i < max_tokens; i++) {

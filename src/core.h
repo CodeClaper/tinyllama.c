@@ -49,5 +49,6 @@ u32 engine_auto_ctx_size(Engine *en, u32 n_ubatch, int n_gpu_layers,
 /* ---- Vocab / BPE lookups ---- */
 i32 vocab_lookup(Vocab *v, const char *text);
 bool vocab_lookup_len(Vocab *v, const char *text, int len, i32 *id);
+int  vocab_think_start_text(Vocab *v, char *buf, int max_len);
 i32 vocab_merge_rank(Vocab *v, i32 id1, i32 id2);
 i32 vocab_merge_result(Vocab *v, i32 id1, i32 id2);

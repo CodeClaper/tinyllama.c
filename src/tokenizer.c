@@ -803,6 +803,28 @@ static int inkling_emit_effort(Vocab *v, const InklingChatIds *id,
                              max_tokens);
 }
 
+/* Append the reasoning marker for an assistant turn, mirroring
+ * chatml_add_reasoning.  Thinking is on by default:
+ *   <|content_thinking|>
+ * and --no-thinking replaces it with an empty, closed block:
+ *   <|content_thinking|><|content_text|>
+ * No-op when the vocabulary does not carry the markers. */
+static void inkling_add_reasoning(Session *s, const InklingChatIds *id,
+                                  u32 *tokens, int *n, int max_tokens) {
+    if (id->thinking == (i32)VOCAB_ID_NONE) return;
+
+    if (!s->no_think) {
+        if (*n + 1 > max_tokens) return;
+        tokens[(*n)++] = (u32)id->thinking;
+        return;
+    }
+
+    if (id->text == (i32)VOCAB_ID_NONE) return;
+    if (*n + 2 > max_tokens) return;
+    tokens[(*n)++] = (u32)id->thinking;
+    tokens[(*n)++] = (u32)id->text;
+}
+
 int inkling_chat_prompt(Session *s, const char *user_msg, const char *sys_msg,
                         u32 *tokens, int max_tokens) {
     Vocab *v = s->en->vocab;
@@ -815,6 +837,7 @@ int inkling_chat_prompt(Session *s, const char *user_msg, const char *sys_msg,
     n = inkling_emit_effort(v, &id, tokens, n, max_tokens);
     n = inkling_emit_turn(v, &id, id.user, user_msg, tokens, n, max_tokens);
     if (n < max_tokens) tokens[n++] = (u32)id.model;
+    inkling_add_reasoning(s, &id, tokens, &n, max_tokens);
     return n;
 }
 
@@ -827,6 +850,7 @@ int inkling_chat_continuation(Session *s, const char *user_msg,
     int n = 0;
     n = inkling_emit_turn(v, &id, id.user, user_msg, tokens, n, max_tokens);
     if (n < max_tokens) tokens[n++] = (u32)id.model;
+    inkling_add_reasoning(s, &id, tokens, &n, max_tokens);
     return n;
 }
 
@@ -868,5 +892,6 @@ int inkling_conversation(Session *s, const ChatMessage *msgs, int n_msgs,
     }
 
     if (n < max_tokens) tokens[n++] = (u32)id.model;
+    inkling_add_reasoning(s, &id, tokens, &n, max_tokens);
     return n;
 }

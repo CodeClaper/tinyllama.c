@@ -923,15 +923,19 @@ static void handle_request(Engine *engine, Session *s, int fd, char *body) {
     bool show_think = !s->no_think &&
                       v->think_start_id != (i32)VOCAB_ID_NONE &&
                       next_token != (u32)v->eos_id;
+    char think_marker[64];
+    int think_marker_len = show_think
+        ? vocab_think_start_text(v, think_marker, (int)sizeof(think_marker))
+        : 0;
 
     if (stream && !buffered_stream) {
         http_stream_start(fd, 200, "OK");
         sse_emit_role(fd, (long)now);
         if (show_think)
-            sse_emit_content(fd, (long)now, "<think>\n", 8);
+            sse_emit_content(fd, (long)now, think_marker, think_marker_len);
     } else if (show_think) {
-        memcpy(resp_body, "<think>\n", 8);
-        resp_used = 8;
+        memcpy(resp_body, think_marker, (size_t)think_marker_len);
+        resp_used = think_marker_len;
     }
 
     for (u32 i = 0; i < max_tokens; i++) {

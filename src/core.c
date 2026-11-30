@@ -672,6 +672,35 @@ bool vocab_lookup_len(Vocab *v, const char *text, int len, i32 *id) {
     return tokenizer_table_get(&v->tokens, key, id);
 }
 
+/* Text echoed for the reasoning marker that the chat prompt pre-fills.
+ * ChatML opens with " thinking" followed by a newline; marker-token
+ * vocabs (Inkling) open with the marker token itself.  Copies at most
+ * max_len-1 bytes into buf, NUL-terminates it and returns the length;
+ * 0 when the vocabulary has no thinking markers. */
+int vocab_think_start_text(Vocab *v, char *buf, int max_len) {
+    if (!v || !buf || max_len <= 0 ||
+        v->think_start_id == (i32)VOCAB_ID_NONE ||
+        (u32)v->think_start_id >= v->n_vocab)
+        return 0;
+
+    Key *tk = &v->token[v->think_start_id];
+    int len = 0;
+    if (tk->content && tk->len > 0) {
+        len = (int)tk->len;
+        if (len > max_len - 1) len = max_len - 1;
+        memcpy(buf, tk->content, (size_t)len);
+    } else {
+        static const char fallback[] = " thinking\n";
+        len = (int)sizeof(fallback) - 1;
+        if (len > max_len - 1) len = max_len - 1;
+        memcpy(buf, fallback, (size_t)len);
+    }
+    if (len > 0 && buf[len - 1] != '\n' && len < max_len - 1)
+        buf[len++] = '\n';
+    buf[len] = '\0';
+    return len;
+}
+
 /* Return merge rank for a pair of token IDs, or -1 if no merge exists. */
 i32 vocab_merge_rank(Vocab *v, i32 id1, i32 id2) {
     if (id1 < 0 || id2 < 0 || (u32)id1 >= v->n_vocab || (u32)id2 >= v->n_vocab)

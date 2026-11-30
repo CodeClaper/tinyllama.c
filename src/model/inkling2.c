@@ -633,6 +633,15 @@ static bool ink_init(Session *s) {
     Weights *w = s->en->weights;
     const char *pfx = m->arch_name[0] ? m->arch_name : "inkling2";
 
+    /* Reasoning markers for the generic chat front-ends: Inkling opens
+     * the thinking block with its content_thinking token and switches
+     * to the answer with content_text, like the Qwen think markers. */
+    Vocab *voc = s->en->vocab;
+    if (voc && voc->think_start_id == (i32)VOCAB_ID_NONE)
+        voc->think_start_id = vocab_lookup(voc, "<|content_thinking|>");
+    if (voc && voc->think_end_id == (i32)VOCAB_ID_NONE)
+        voc->think_end_id = vocab_lookup(voc, "<|content_text|>");
+
     s->tokens = scalloc((u64)s->ctx_size, sizeof(u32));
     s->logits = scalloc((u64)s->cfg.n_vocab, sizeof(float));
 
