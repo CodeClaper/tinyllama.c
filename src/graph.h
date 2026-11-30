@@ -49,6 +49,36 @@ void  graph_state_free(void *ptr, BackendType backend);
 void  graph_state_zero(void *ptr, size_t bytes, BackendType backend);
 
 GraphNode *graph_input(Graph *g, u32 n_tokens);
+
+/* Generic building blocks added for the Inkling-2 family.  They are
+ * deliberately architecture-neutral so other models can reuse them. */
+GraphNode *graph_l2_norm(Graph *g, GraphNode *src, TensorInfo *scale,
+                         float threshold, u32 vec, u32 scale_heads);
+GraphNode *graph_rms_norm_vec_nw(Graph *g, GraphNode *src, u32 vec, float eps);
+GraphNode *graph_concat(Graph *g, GraphNode *a, GraphNode *b,
+                        u32 wa, u32 wb);
+GraphNode *graph_short_conv(Graph *g, GraphNode *src, GraphNode *dyn,
+                            TensorInfo *weight, u32 state, u32 kernel,
+                            u32 channels, u32 n_heads, u32 offset);
+GraphNode *graph_rel_attn(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
+                          GraphNode *r, GraphNode *sink,
+                          TensorInfo *rel_bias, u32 kv_state, u32 window,
+                          u32 extent, u32 n_rel, u32 use_log_scale,
+                          float log_alpha, u32 log_floor);
+GraphNode *graph_mix(Graph *g, GraphNode *states, TensorInfo *query,
+                     u32 n_states, u32 query_idx);
+GraphNode *graph_ctrl(Graph *g, GraphNode *cur, GraphNode *msg,
+                      TensorInfo *down, TensorInfo *gain, TensorInfo *forget);
+GraphNode *graph_moe(Graph *g, GraphNode *cur,
+                     TensorInfo *gate_inp, TensorInfo *gate_up,
+                     TensorInfo *down, TensorInfo *exp_bias,
+                     TensorInfo *gate_scale, TensorInfo *down_scale,
+                     u32 n_exp, u32 n_used, u32 n_ff);
+GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate);
+
+/* Explicit boundary copy used by architectures that bank checkpoints
+ * across an offload split. */
+GraphNode *graph_copy_to_cpu(Graph *g, GraphNode *src);
 GraphNode *graph_embed(Graph *g, GraphNode *token_id, TensorInfo *weight, u32 n_tokens);
 GraphNode *graph_rms_norm(Graph *g, GraphNode *src, TensorInfo *weight);
 GraphNode *graph_rms_norm_heads(Graph *g, GraphNode *src, TensorInfo *weight, u32 n_heads, u32 head_dim, u32 in_stride, u32 out_stride);

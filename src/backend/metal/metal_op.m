@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "../../def.h"
+#include "../../model/model.h"
 #include "metal.h"
 #include "metal_internal.h"
 #include "metal_op.h"
@@ -226,7 +227,7 @@ static u32 op_param(const OpCtx *c, int k) {
 /* OP_EMBED */
 static bool metal_op_embed(OpCtx *c) {
     TensorInfo *te = c->node->weights[0];
-    bool te_trans  = (te->dim[0] == (i64)c->cfg->n_vocab);
+    bool te_trans  = (te->dim[1] == (i64)c->od);
     id<MTLBuffer> raw = metal_i_weight(te);
     if (!raw) return false;
     id<MTLBuffer> ids, bdst;
@@ -702,6 +703,17 @@ bool metal_graph_op(OpCtx *c) {
         case OP_SSM_CONV:       return metal_op_ssm_conv(c);
         case OP_SSM_DELTA:      return metal_op_ssm_delta(c);
         case OP_ATTN:           return metal_op_attn(c);
+        /* Data-dependent Inkling ops run on the host; Metal's shared
+         * arena makes the same buffers CPU-visible without copies. */
+        case OP_L2_NORM:        return ink_op_l2_norm(c);
+        case OP_RMS_NORM_VEC_NW:return ink_op_rms_norm_vec_nw(c);
+        case OP_CONCAT:         return ink_op_concat(c);
+        case OP_SHORT_CONV:     return ink_op_short_conv(c);
+        case OP_REL_ATTN:       return ink_op_rel_attn(c);
+        case OP_MIX:            return ink_op_mix(c);
+        case OP_CTRL:           return ink_op_ctrl(c);
+        case OP_MOE:            return ink_op_moe(c);
+        case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         default:                return false;
     }
 }

@@ -21,6 +21,7 @@ void  tensor_get_f32_batch(TensorInfo *ti, u64 i0, u64 nb, float *out);
 
 /* ---- Model metadata access & loading ---- */
 bool model_get_i32(Model *m, const char *key, i32 *out);
+bool model_get_i32_at(Model *m, const char *key, u32 idx, i32 *out);
 bool model_get_f32(Model *m, const char *key, float *out);
 Model *model_load(const char *path);
 

@@ -86,6 +86,7 @@ static const GGUFTypeInfo gguf_types[] = {
     [28] = {"f64",      1,   8},
     [29] = {"iq1_m",  256,  56},
     [30] = {"bf16",     1,   2},
+    [40] = {"nvfp4",   64,  36},
 };
 
 /* Read a single f32/f16/bf16/quantised weight from a GGUF tensor at index i.
@@ -351,6 +352,7 @@ static const char *arch_key_prefix(ModelArch arch) {
         case ARCH_FALCON:    return "falcon";
         case ARCH_FALCON_H1: return "falcon-h1";
         case ARCH_GEMMA3:    return "gemma3";
+        case ARCH_INKLING2:  return "inkling2";
         default:             return "llama";
     }
 }
@@ -460,6 +462,47 @@ bool model_get_i32(Model *m, const char *key, i32 *out) {
     return cursor_i32(&c, out);
 }
 
+/* Read one element of an integer array metadata value (u8/i8/u32/i32/bool).
+ * Used by architectures that store per-layer head counts or flags as arrays. */
+bool model_get_i32_at(Model *m, const char *key, u32 idx, i32 *out) {
+    ArrayRef a;
+    if (!model_get_array(m, (char *)key, &a)) return false;
+    if (idx >= a.len) return false;
+
+    Cursor c = cursor_at(m->map, m->size, a.data_pos);
+    for (u32 i = 0; i <= idx; i++) {
+        i32 v;
+        switch (a.type) {
+            case GGUF_VALUE_UINT8:
+            case GGUF_VALUE_INT8:
+            case GGUF_VALUE_BOOL: {
+                u8 x;
+                if (!cursor_read(&c, &x, 1)) return false;
+                v = (i32)x;
+                break;
+            }
+            case GGUF_VALUE_UINT16:
+            case GGUF_VALUE_INT16: {
+                u16 x;
+                if (!cursor_read(&c, &x, 2)) return false;
+                v = (i32)x;
+                break;
+            }
+            case GGUF_VALUE_UINT32:
+            case GGUF_VALUE_INT32: {
+                i32 x;
+                if (!cursor_i32(&c, &x)) return false;
+                v = x;
+                break;
+            }
+            default:
+                return false;
+        }
+        if (i == idx) { *out = v; return true; }
+    }
+    return false;
+}
+
 /* Read an f32-typed metadata value. */
 bool model_get_f32(Model *m, const char *key, float *out) {
     KV *kv = model_find_kv(m, (char *)key);
@@ -484,6 +527,8 @@ static ModelArch model_detect_arch(Model *m) {
     if (key_streq(arch_name, "falcon"))    return ARCH_FALCON;
     if (key_streq(arch_name, "falcon-h1")) return ARCH_FALCON_H1;
     if (key_streq(arch_name, "gemma3"))    return ARCH_GEMMA3;
+    if (key_streq(arch_name, "inkling2") ||
+        key_streq(arch_name, "inkling2_loop")) return ARCH_INKLING2;
     slog(ERROR, "Unknown architecture: %s, can't to support.", get_key_name(arch_name));
     return ARCH_UNKNOWN;
 }
@@ -1575,6 +1620,8 @@ void arch_config_init(Engine *en, ArchConfig *cfg) {
     TensorInfo *te = w->tensors[TENSOR_TOKEN_EMBD];
     if (te && te->ndim >= 2) {
         if (te->dim[0] == cfg->n_vocab) cfg->n_embd = (u32)te->dim[1];
+        else if (cfg->n_vocab > 0 && te->dim[0] >= cfg->n_vocab &&
+                 te->dim[1] < cfg->n_vocab) cfg->n_embd = (u32)te->dim[1];
         else cfg->n_embd = (u32)te->dim[0];
     } else if (te && te->ndim == 1)
         cfg->n_embd = (u32)te->dim[0];
@@ -1608,11 +1655,23 @@ void arch_config_init(Engine *en, ArchConfig *cfg) {
         }                                                               \
     } while(0)
 
-    /* Attention head count. */
+    /* Attention head count.  Inkling stores these as per-layer arrays. */
     TRY_I32("attention.head_count",     n_head);
+    if (cfg->n_head == 0) {
+        char k[96];
+        int n = snprintf(k, sizeof(k), "%s.attention.head_count", pfx);
+        if (n > 0 && (size_t)n < sizeof(k) && model_get_i32_at(en->model, k, 0, &v32))
+            cfg->n_head = (u32)v32;
+    }
 
     /* KV head count (GQA support). */
     TRY_I32("attention.head_count_kv",  n_kv_head);
+    if (cfg->n_kv_head == 0) {
+        char k[96];
+        int n = snprintf(k, sizeof(k), "%s.attention.head_count_kv", pfx);
+        if (n > 0 && (size_t)n < sizeof(k) && model_get_i32_at(en->model, k, 0, &v32))
+            cfg->n_kv_head = (u32)v32;
+    }
     if (cfg->n_kv_head == 0) cfg->n_kv_head = cfg->n_head; /* MHA fallback */
 
     /* Head dimension (Q). */
@@ -1690,6 +1749,21 @@ static size_t layer_weight_bytes(LayerWeights *lw) {
     return bytes;
 }
 
+/* Architectures whose layer tensor map is intentionally empty (e.g.
+ * Inkling-2 resolves tensors directly from names) still need a useful
+ * per-layer weight estimate for the GPU auto-fit. */
+static size_t estimated_layer_bytes(Engine *en) {
+    Weights *w = en->weights;
+    if (!en || !en->model || !w || w->n_layer == 0) return 0;
+    size_t total = 0;
+    for (u64 i = 0; i < en->model->n_tensor; i++) {
+        Key *k = &en->model->tensor[i].key;
+        if (k->len > 4 && memcmp(k->content, "blk.", 4) == 0)
+            total += (size_t)en->model->tensor[i].bytes;
+    }
+    return total / w->n_layer;
+}
+
 /* Upper bound on the weights that will live in device memory for a
  * given offload depth.  A negative depth means the auto-fit may place
  * every layer on the device, so count the whole model. */
@@ -1708,8 +1782,12 @@ static size_t gpu_weight_bytes(Engine *en, ArchConfig *cfg, int n_gpu_layers) {
     size_t total = 0;
     TensorInfo *te = w->tensors[TENSOR_TOKEN_EMBD];
     if (te) total += (size_t)te->bytes;
-    for (u32 l = 0; l < (u32)n_gpu_layers && l < L; l++)
-        total += layer_weight_bytes(&w->layers[l]);
+    size_t fallback = estimated_layer_bytes(en);
+    for (u32 l = 0; l < (u32)n_gpu_layers && l < L; l++) {
+        size_t lw = (en->model->arch == ARCH_INKLING2)
+                  ? fallback : layer_weight_bytes(&w->layers[l]);
+        total += lw ? lw : fallback;
+    }
     return total;
 }
 
@@ -1778,9 +1856,12 @@ static int gpu_layers_fit_at(Engine *en, ArchConfig *cfg, u32 ctx_size,
                       * 36.0 * (double)slots;
     size_t arena_layer = (size_t)(arena_full / (double)L);
 
+    size_t fallback = estimated_layer_bytes(en);
     int n = 0;
     for (u32 l = 0; l < L; l++) {
-        size_t lw = layer_weight_bytes(&w->layers[l]);
+        size_t lw = (en->model->arch == ARCH_INKLING2)
+                  ? fallback : layer_weight_bytes(&w->layers[l]);
+        if (!lw) lw = fallback;
         bool attn = w->layers[l].tensors[TENSOR_ATTN_K] != NULL;
         size_t add = lw + (attn ? kv : 0) + arena_layer;
         if (used + add > budget) break;
@@ -2042,6 +2123,7 @@ Session *session_create(Engine *en, u32 ctx_size, u32 n_ubatch,
         case ARCH_FALCON:    s->ops = falcon_ops;    break;
         case ARCH_FALCON_H1: s->ops = falcon_h1_ops; break;
         case ARCH_GEMMA3:    s->ops = gemma3_ops;    break;
+        case ARCH_INKLING2:  s->ops = inkling2_ops;  break;
         default:
             slog(WARN, "Unknown architecture, falling back to llama.");
             s->ops = llama_ops;

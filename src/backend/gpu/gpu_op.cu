@@ -23,6 +23,7 @@
 #include "gpu_op.h"
 
 extern "C" {
+#include "../../model/model.h"
 #include "../../slog.h"
 }
 
@@ -698,7 +699,7 @@ __global__ void k_attn(const float *__restrict__ qd, const float *__restrict__ c
 
 static bool gpu_op_embed(OpCtx *c) {
     TensorInfo *te = c->node->weights[0];
-    bool te_trans  = (te->dim[0] == (i64)c->cfg->n_vocab);
+    bool te_trans  = (te->dim[1] == (i64)c->od);
     const u32 *tok = (const u32 *)c->node->src[0]->data;
     const u8 *raw  = gpu_weight_dev(te);
     if (!raw || !tok) return false;
@@ -961,6 +962,67 @@ static bool gpu_op_attn(OpCtx *c) {
     return true;
 }
 
+/* Dynamic Inkling-style ops are data-dependent and keep their control
+ * flow on the host.  For CUDA, stage their inputs/outputs through host
+ * memory; the heavy static matmuls in the same graph still run on the
+ * device. */
+static bool gpu_host_fallback(OpCtx *c, bool (*fn)(OpCtx *)) {
+    if (!c || !c->node || !fn) return false;
+    GraphNode local = *c->node;
+    GraphNode srccopy[GRAPH_NODE_MAX_SRC];
+    GraphNode srccopy2[GRAPH_NODE_MAX_SRC];
+    void *hs[2 * GRAPH_NODE_MAX_SRC] = { NULL };
+    float *hd = NULL;
+    size_t osz = (size_t)c->r * c->od * sizeof(float);
+    OpCtx hc;
+    bool ok = false;
+
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src[k];
+        if (!s) { local.src[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (bytes == 0) goto fail;
+        hs[k] = malloc(bytes);
+        if (!hs[k]) goto fail;
+        CHECK(cudaMemcpy(hs[k], s->data, bytes, cudaMemcpyDeviceToHost));
+        srccopy[k] = *s;
+        srccopy[k].data = hs[k];
+        local.src[k] = &srccopy[k];
+    }
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src2[k];
+        if (!s) { local.src2[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (bytes == 0) goto fail;
+        hs[GRAPH_NODE_MAX_SRC + k] = malloc(bytes);
+        if (!hs[GRAPH_NODE_MAX_SRC + k]) goto fail;
+        CHECK(cudaMemcpy(hs[GRAPH_NODE_MAX_SRC + k], s->data, bytes,
+                         cudaMemcpyDeviceToHost));
+        srccopy2[k] = *s;
+        srccopy2[k].data = hs[GRAPH_NODE_MAX_SRC + k];
+        local.src2[k] = &srccopy2[k];
+    }
+
+    if (osz == 0) goto fail;
+    hd = (float *)malloc(osz);
+    if (!hd) goto fail;
+
+    hc = *c;
+    hc.node = &local;
+    hc.dst  = hd;
+    ok = fn(&hc);
+    if (ok)
+        CHECK(cudaMemcpy(c->dst, hd, osz, cudaMemcpyHostToDevice));
+    free(hd);
+    for (int k = 0; k < 2 * GRAPH_NODE_MAX_SRC; k++) free(hs[k]);
+    return ok;
+
+fail:
+    free(hd);
+    for (int k = 0; k < 2 * GRAPH_NODE_MAX_SRC; k++) free(hs[k]);
+    return false;
+}
+
 /* ================================================================
  * Dispatch — the GPU twin of graph.c's op_table
  * ================================================================ */
@@ -989,6 +1051,15 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_SSM_CONV:       return gpu_op_ssm_conv(c);
         case OP_SSM_DELTA:      return gpu_op_ssm_delta(c);
         case OP_ATTN:           return gpu_op_attn(c);
+        case OP_L2_NORM:        return gpu_host_fallback(c, ink_op_l2_norm);
+        case OP_RMS_NORM_VEC_NW:return gpu_host_fallback(c, ink_op_rms_norm_vec_nw);
+        case OP_CONCAT:         return gpu_host_fallback(c, ink_op_concat);
+        case OP_SHORT_CONV:     return gpu_host_fallback(c, ink_op_short_conv);
+        case OP_REL_ATTN:       return gpu_host_fallback(c, ink_op_rel_attn);
+        case OP_MIX:            return gpu_host_fallback(c, ink_op_mix);
+        case OP_CTRL:           return gpu_host_fallback(c, ink_op_ctrl);
+        case OP_MOE:            return gpu_host_fallback(c, ink_op_moe);
+        case OP_SIGMOID_MUL:    return gpu_host_fallback(c, ink_op_sigmoid_mul);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */
         default:                return false;

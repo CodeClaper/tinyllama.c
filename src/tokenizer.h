@@ -16,4 +16,9 @@ int llama3_chat_prompt(Session *s, const char *user_msg, const char *sys_msg, u3
 int llama3_chat_continuation(Session *s, const char *user_msg, u32 *tokens, int max_tokens);
 int llama3_conversation(Session *s, const ChatMessage *msgs, int n_msgs, u32 *tokens, int max_tokens);
 
+/* Inkling 2 message-token template. */
+int inkling_chat_prompt(Session *s, const char *user_msg, const char *sys_msg, u32 *tokens, int max_tokens);
+int inkling_chat_continuation(Session *s, const char *user_msg, u32 *tokens, int max_tokens);
+int inkling_conversation(Session *s, const ChatMessage *msgs, int n_msgs, u32 *tokens, int max_tokens);
+
 #endif

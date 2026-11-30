@@ -610,28 +610,6 @@ static void scalar_block_iq2_xxs(const u8 *data, float *out) {
     }
 }
 
-static void scalar_block_iq2_xs(const u8 *data, float *out) {
-    float d = f16_to_f32(*(const u16 *)data);
-    for (u32 o = 0; o < 256; o++) {
-        u32 sh = (data[2 + (o >> 3)] >> (o & 7)) & 1;
-        u32 q  = (data[2 + 32 + (o >> 2)] >> ((o & 3) << 1)) & 0x3;
-        i8  sc = (i8)data[2 + 32 + 64 + (o >> 4)];
-        out[o] = d * (float)sc * iq2_xs_grid[q | (sh << 2)];
-    }
-}
-
-static void scalar_block_iq3_xxs(const u8 *data, float *out) {
-    float d = f16_to_f32(*(const u16 *)data);
-    for (u32 o = 0; o < 256; o++) {
-        u32 qh  = (data[2 + (o >> 5)] >> (o & 31)) & 1;
-        u32 qm  = (data[10 + (o >> 3)] >> (o & 7)) & 1;
-        u32 ql  = (data[42 + (o >> 1)] >> ((o & 1) << 2)) & 0xF;
-        u32 grp = (data[42 + 128 + (o >> 3)] >> ((o & 7) << 1)) & 0x3;
-        i8  sc  = (i8)data[42 + 128 + 64 + (o >> 4)];
-        out[o] = d * (float)sc * iq3_xxs_grid[ql | (qm << 4) | (qh << 5) | (grp << 6)];
-    }
-}
-
 static void scalar_block_iq1_s(const u8 *data, float *out) {
     float d = f16_to_f32(*(const u16 *)data);
     for (u32 o = 0; o < 256; o++) {
@@ -661,27 +639,24 @@ static void scalar_block_iq1_m(const u8 *data, float *out) {
     }
 }
 
-static void scalar_block_iq3_s(const u8 *data, float *out) {
-    float d = f16_to_f32(*(const u16 *)data);
-    for (u32 o = 0; o < 256; o++) {
-        u32 sign = (data[2 + (o >> 3)] >> (o & 7)) & 1;
-        u32 qh   = (data[34 + (o >> 5)] >> (o & 31)) & 1;
-        u32 qm   = (data[42 + (o >> 3)] >> (o & 7)) & 1;
-        u32 ql   = (data[74 + (o >> 1)] >> ((o & 1) << 2)) & 0xF;
-        i8  sc   = (i8)data[74 + 128 + (o >> 4)];
-        out[o] = d * (float)sc * iq3_s_grid[ql | (qm << 4) | (qh << 5) | (sign << 6)];
-    }
-}
-
-static void scalar_block_iq2_s(const u8 *data, float *out) {
-    float d = f16_to_f32(*(const u16 *)data);
-    for (u32 o = 0; o < 256; o++) {
-        u32 sign = (data[2 + (o >> 3)] >> (o & 7)) & 1;
-        u32 qh   = (data[34 + (o >> 5)] >> (o & 31)) & 1;
-        u32 ql   = (data[42 + (o >> 1)] >> ((o & 1) << 2)) & 0xF;
-        i8  sc   = (i8)data[42 + 128 + (o >> 4) + ((o >> 4) & 1) * 16];
-        u32 sc_l = (data[42 + 128 + (o >> 5)] >> ((o & 31) >> 2)) & 0x3;
-        out[o] = d * ((float)sc + 0.125f * (float)(i32)sc_l) * iq2_xs_grid[ql | (qh << 4) | (sign << 5)];
+static void scalar_block_nvfp4(const u8 *data, float *out) {
+    static const i8 kv[16] = { 0, 1, 2, 3, 4, 6, 8, 12,
+                               0, -1, -2, -3, -4, -6, -8, -12 };
+    for (u32 sub = 0; sub < 4; sub++) {
+        u8 e = data[sub];
+        float d = 0.0f;
+        if (e != 0 && e != 0x7F) {
+            int exp = (e >> 3) & 0xF, man = e & 7;
+            float raw = exp == 0 ? ldexpf((float)man, -9)
+                                 : ldexpf(1.0f + (float)man / 8.0f, exp - 7);
+            d = raw * 0.5f;
+        }
+        const u8 *qs = data + 4 + sub * 8;
+        float *o = out + sub * 16;
+        for (u32 j = 0; j < 8; j++) {
+            o[j]     = (float)kv[qs[j] & 0xF] * d;
+            o[j + 8] = (float)kv[qs[j] >> 4] * d;
+        }
     }
 }
 
@@ -722,12 +697,12 @@ static block_dequant_fn block_table[] = {
     [GGUF_TYPE_Q6_K]     = sse_block_q6_k,
     [GGUF_TYPE_Q8_K]     = sse_block_q8_k,
     [GGUF_TYPE_IQ2_XXS]  = scalar_block_iq2_xxs,
-    [GGUF_TYPE_IQ2_XS]   = scalar_block_iq2_xs,
-    [GGUF_TYPE_IQ3_XXS]  = scalar_block_iq3_xxs,
+    [GGUF_TYPE_IQ2_XS]   = gguf_iq2_xs_block,
+    [GGUF_TYPE_IQ3_XXS]  = gguf_iq3_xxs_block,
     [GGUF_TYPE_IQ1_S]    = scalar_block_iq1_s,
     [GGUF_TYPE_IQ4_NL]   = scalar_block_iq4_nl,
-    [GGUF_TYPE_IQ3_S]    = scalar_block_iq3_s,
-    [GGUF_TYPE_IQ2_S]    = scalar_block_iq2_s,
+    [GGUF_TYPE_IQ3_S]    = gguf_iq3_s_block,
+    [GGUF_TYPE_IQ2_S]    = gguf_iq2_s_block,
     [GGUF_TYPE_IQ4_XS]   = scalar_block_iq4_xs,
     [GGUF_TYPE_I8]       = NULL,
     [GGUF_TYPE_I16]      = NULL,
@@ -736,6 +711,7 @@ static block_dequant_fn block_table[] = {
     [GGUF_TYPE_F64]      = NULL,
     [GGUF_TYPE_IQ1_M]    = scalar_block_iq1_m,
     [GGUF_TYPE_BF16]     = NULL,
+    [GGUF_TYPE_NVFP4]    = scalar_block_nvfp4,
 };
 
 /* ================================================================
@@ -775,6 +751,9 @@ void gguf_dequant_batch(TensorInfo *ti, u64 i0, u64 nb, float *out) {
             case GGUF_TYPE_IQ4_NL: block_bytes = 18; break;
             default: goto fallback;
         }
+    } else if (type == GGUF_TYPE_NVFP4) {
+        block_elems = 64;
+        block_bytes = 36;
     } else {
         block_elems = BLOCK_KQUANT;
         switch (type) {

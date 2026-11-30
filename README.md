@@ -29,9 +29,10 @@ Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pur
   - Qwen3 / Qwen3.5
   - Falcon-H1 (attention + Mamba2 hybrid)
   - Gemma 3
+  - Inkling-2 / Inkling-2-Loop (short convolutions, relative attention, MoE, looped core)
   - DeepSeek (including MLA) — WIP
   - Falcon — WIP
-- Multiple quantization formats (Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, IQ3_XXS, etc.)
+- Multiple quantization formats (Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, NVFP4, etc.)
 - select-based event loop for HTTP serving (concurrent workers handle inference)
 - Optional CUDA GPU acceleration with automatic CPU fallback (`GPU=1 make`)
 - Optional Metal GPU acceleration on macOS with automatic CPU fallback (`METAL=1 make`)
@@ -50,6 +51,7 @@ Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pur
 | Falcon | `falcon` | WIP |
 | Falcon-H1 | `falcon-h1` | Supported |
 | Gemma 3 | `gemma3` | Supported |
+| Inkling-2 / Inkling-2-Loop | `inkling2` / `inkling2_loop` | Supported |
 
 ## Dependencies
 
@@ -308,6 +310,7 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
     - falcon.c        — Falcon architecture (WIP)
     - falcon_h1.c     — Falcon-H1 architecture (attention + Mamba2)
     - gemma3.c        — Gemma 3 architecture
+    - inkling2.c      — Inkling-2 / Inkling-2-Loop architecture
   - backend/          — Hardware backends
     - cpu/            — CPU-optimized kernels
       - cpu.c         — Kernel dispatcher

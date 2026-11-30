@@ -16,6 +16,7 @@
 #include "../../core.h"
 #include "../../kvcache.h"
 #include "../../mm.h"
+#include "../../model/model.h"
 #include "../../slog.h"
 #include "cpu.h"
 #include "cpu_op.h"
@@ -507,7 +508,7 @@ static void gated_delta_step(const float *Q, const float *K, const float *V,
 
 static bool op_embed(OpCtx *c) {
     TensorInfo *te = c->node->weights[0];
-    bool te_trans  = (te->dim[0] == (i64)c->cfg->n_vocab);
+    bool te_trans  = (te->dim[1] == (i64)c->od);
     u32 *tok = (u32 *)c->node->src[0]->data;
 
     /* Always the full batch: the embedding of every input row is needed. */
@@ -1093,6 +1094,15 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_MAMBA2_CONV:    return op_mamba2_conv(c);
         case OP_MAMBA2_SCAN:    return op_mamba2_scan(c);
         case OP_ATTN:           return op_attn(c);
+        case OP_L2_NORM:        return ink_op_l2_norm(c);
+        case OP_RMS_NORM_VEC_NW:return ink_op_rms_norm_vec_nw(c);
+        case OP_CONCAT:         return ink_op_concat(c);
+        case OP_SHORT_CONV:     return ink_op_short_conv(c);
+        case OP_REL_ATTN:       return ink_op_rel_attn(c);
+        case OP_MIX:            return ink_op_mix(c);
+        case OP_CTRL:           return ink_op_ctrl(c);
+        case OP_MOE:            return ink_op_moe(c);
+        case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */
         default:                return false;

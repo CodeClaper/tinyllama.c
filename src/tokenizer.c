@@ -756,3 +756,117 @@ int gemma_conversation(Session *s, const ChatMessage *msgs, int n_msgs,
     #undef ADD_TEXT
     return n;
 }
+
+/* ------------------------------------------------------------------ */
+/* Inkling 2 chat template                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    i32 user, model, system, tool;
+    i32 text, thinking, end, eos;
+} InklingChatIds;
+
+static bool inkling_chat_ids(Vocab *v, InklingChatIds *id) {
+    id->user     = vocab_lookup(v, "<|message_user|>");
+    id->model    = vocab_lookup(v, "<|message_model|>");
+    id->system   = vocab_lookup(v, "<|message_system|>");
+    id->tool     = vocab_lookup(v, "<|message_tool|>");
+    id->text     = vocab_lookup(v, "<|content_text|>");
+    id->thinking = vocab_lookup(v, "<|content_thinking|>");
+    id->end      = vocab_lookup(v, "<|end_message|>");
+    id->eos      = v->eos_id;
+    return id->user != (i32)VOCAB_ID_NONE &&
+           id->model != (i32)VOCAB_ID_NONE &&
+           id->system != (i32)VOCAB_ID_NONE &&
+           id->text != (i32)VOCAB_ID_NONE &&
+           id->end != (i32)VOCAB_ID_NONE;
+}
+
+static int inkling_emit_turn(Vocab *v, const InklingChatIds *id, i32 role,
+                             const char *content, u32 *tokens, int n,
+                             int max_tokens) {
+    if (n < max_tokens) tokens[n++] = (u32)role;
+    if (n < max_tokens) tokens[n++] = (u32)id->text;
+    if (n < max_tokens) {
+        int len = (int)strlen(content ? content : "");
+        n += tokenize(v, content ? content : "", len, tokens + n,
+                      max_tokens - n);
+    }
+    if (n < max_tokens) tokens[n++] = (u32)id->end;
+    return n;
+}
+
+static int inkling_emit_effort(Vocab *v, const InklingChatIds *id,
+                               u32 *tokens, int n, int max_tokens) {
+    return inkling_emit_turn(v, id, id->system,
+                             "Thinking effort level: 0.9", tokens, n,
+                             max_tokens);
+}
+
+int inkling_chat_prompt(Session *s, const char *user_msg, const char *sys_msg,
+                        u32 *tokens, int max_tokens) {
+    Vocab *v = s->en->vocab;
+    InklingChatIds id;
+    if (!inkling_chat_ids(v, &id)) return 0;
+
+    int n = 0;
+    if (sys_msg && sys_msg[0])
+        n = inkling_emit_turn(v, &id, id.system, sys_msg, tokens, n, max_tokens);
+    n = inkling_emit_effort(v, &id, tokens, n, max_tokens);
+    n = inkling_emit_turn(v, &id, id.user, user_msg, tokens, n, max_tokens);
+    if (n < max_tokens) tokens[n++] = (u32)id.model;
+    return n;
+}
+
+int inkling_chat_continuation(Session *s, const char *user_msg,
+                              u32 *tokens, int max_tokens) {
+    Vocab *v = s->en->vocab;
+    InklingChatIds id;
+    if (!inkling_chat_ids(v, &id)) return 0;
+
+    int n = 0;
+    n = inkling_emit_turn(v, &id, id.user, user_msg, tokens, n, max_tokens);
+    if (n < max_tokens) tokens[n++] = (u32)id.model;
+    return n;
+}
+
+int inkling_conversation(Session *s, const ChatMessage *msgs, int n_msgs,
+                         u32 *tokens, int max_tokens) {
+    Vocab *v = s->en->vocab;
+    InklingChatIds id;
+    if (!inkling_chat_ids(v, &id)) return 0;
+
+    int n = 0;
+    int first = 0;
+    bool effort = false;
+
+    while (first < n_msgs && msgs[first].role &&
+           strcmp(msgs[first].role, "system") == 0) {
+        n = inkling_emit_turn(v, &id, id.system,
+                              msgs[first].content ? msgs[first].content : "",
+                              tokens, n, max_tokens);
+        first++;
+    }
+    n = inkling_emit_effort(v, &id, tokens, n, max_tokens);
+    effort = true;
+    (void)effort;
+
+    for (int i = first; i < n_msgs; i++) {
+        const char *role = (msgs[i].role && msgs[i].role[0])
+                         ? msgs[i].role : "user";
+        i32 rt = id.user;
+        if (!strcmp(role, "assistant")) rt = id.model;
+        else if (!strcmp(role, "system")) rt = id.system;
+        else if (!strcmp(role, "tool")) rt = id.tool;
+
+        n = inkling_emit_turn(v, &id, rt,
+                              msgs[i].content ? msgs[i].content : "",
+                              tokens, n, max_tokens);
+        if (rt == id.model && id.eos != (i32)VOCAB_ID_NONE &&
+            n < max_tokens)
+            tokens[n++] = (u32)id.eos;
+    }
+
+    if (n < max_tokens) tokens[n++] = (u32)id.model;
+    return n;
+}

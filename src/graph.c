@@ -48,7 +48,16 @@ static int op_stat_class(GraphOp op) {
         case OP_MATMUL:
         case OP_MATMULARRY:     return ST_MM;
         case OP_MATMUL_T:       return ST_MM_T;
-        case OP_ATTN:           return ST_ATTN;
+        case OP_ATTN:
+        case OP_REL_ATTN:       return ST_ATTN;
+        case OP_SHORT_CONV:     return ST_SSM;
+        case OP_MOE:            return ST_MM;
+        case OP_L2_NORM:
+        case OP_RMS_NORM_VEC_NW:
+        case OP_CONCAT:
+        case OP_MIX:
+        case OP_CTRL:
+        case OP_SIGMOID_MUL:    return ST_OTHER;
         case OP_ROPE_NEOX:
         case OP_ROPE_NORM:      return ST_ROPE;
         case OP_SILU:           return ST_SILU;
@@ -194,6 +203,119 @@ void graph_state_zero(void *ptr, size_t bytes, BackendType backend) {
  * nb[0] = element size) is recorded in the node itself; the data slot
  * lives in the graph arena and is filled by graph_compute() at
  * execution time with the concrete tokens. */
+/* Single-node Inkling-2 pass: the CPU operator runs the complete
+ * prelude / looped-core / tail stack itself, because its cross-layer
+ * residual banks and recurrent short-conv state do not map cleanly onto
+ * the generic per-op graph. */
+/* Optional per-vector scale + L2 clip: x * scale, then scale each
+ * vector so its norm is at most `threshold`. */
+GraphNode *graph_l2_norm(Graph *g, GraphNode *src, TensorInfo *scale,
+                         float threshold, u32 vec, u32 scale_heads) {
+    if (!g || !src || vec == 0 || scale_heads == 0) return GRAPH_NODE_NONE;
+    u32 bits;
+    memcpy(&bits, &threshold, sizeof(bits));
+    u32 params[] = { bits, vec, scale_heads };
+    return node_add(g, OP_L2_NORM, (GraphNode *[]){ src, NULL, NULL, NULL },
+                    (TensorInfo *[]){ scale, NULL, NULL, NULL }, params, 3);
+}
+
+GraphNode *graph_rms_norm_vec_nw(Graph *g, GraphNode *src, u32 vec, float eps) {
+    if (!g || !src || vec == 0) return GRAPH_NODE_NONE;
+    u32 vec_bits, eps_bits;
+    memcpy(&vec_bits, &vec, sizeof(vec_bits));
+    memcpy(&eps_bits, &eps, sizeof(eps_bits));
+    u32 params[] = { vec_bits, eps_bits };
+    return node_add(g, OP_RMS_NORM_VEC_NW,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, params, 2);
+}
+
+GraphNode *graph_concat(Graph *g, GraphNode *a, GraphNode *b,
+                        u32 wa, u32 wb) {
+    if (!g || !a || !b || wa == 0 || wb == 0) return GRAPH_NODE_NONE;
+    u32 params[] = { wa, wb };
+    return node_add(g, OP_CONCAT, (GraphNode *[]){ a, b, NULL, NULL },
+                    NULL, params, 2);
+}
+
+GraphNode *graph_short_conv(Graph *g, GraphNode *src, GraphNode *dyn,
+                            TensorInfo *weight, u32 state, u32 kernel,
+                            u32 channels, u32 n_heads, u32 offset) {
+    if (!g || !src || !weight || kernel < 1 || channels == 0 ||
+        n_heads == 0 || channels % n_heads != 0 || state >= g->n_state)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { state, kernel, channels, n_heads, offset };
+    return node_add(g, OP_SHORT_CONV,
+                    (GraphNode *[]){ src, dyn, NULL, NULL },
+                    (TensorInfo *[]){ weight, NULL, NULL, NULL }, params, 5);
+}
+
+GraphNode *graph_rel_attn(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
+                          GraphNode *r, GraphNode *sink, TensorInfo *rel_bias,
+                          u32 kv_state, u32 window, u32 extent, u32 n_rel,
+                          u32 use_log_scale, float log_alpha, u32 log_floor) {
+    if (!g || !q || !k || !v || !r || !sink || !rel_bias ||
+        kv_state >= g->n_state || n_rel == 0)
+        return GRAPH_NODE_NONE;
+    u32 alpha_bits;
+    memcpy(&alpha_bits, &log_alpha, sizeof(alpha_bits));
+    u32 params[] = { kv_state, window, extent, n_rel, use_log_scale,
+                     alpha_bits, log_floor };
+    GraphNode *n = node_add(g, OP_REL_ATTN,
+                    (GraphNode *[]){ q, k, v, r },
+                    (TensorInfo *[]){ rel_bias, NULL, NULL, NULL }, params, 7);
+    if (n) n->src2[0] = sink;
+    return n;
+}
+
+GraphNode *graph_mix(Graph *g, GraphNode *states, TensorInfo *query,
+                     u32 n_states, u32 query_idx) {
+    if (!g || !states || !query || n_states == 0) return GRAPH_NODE_NONE;
+    u32 params[] = { n_states, query_idx };
+    return node_add(g, OP_MIX, (GraphNode *[]){ states, NULL, NULL, NULL },
+                    (TensorInfo *[]){ query, NULL, NULL, NULL }, params, 2);
+}
+
+GraphNode *graph_ctrl(Graph *g, GraphNode *cur, GraphNode *msg,
+                      TensorInfo *down, TensorInfo *gain, TensorInfo *forget) {
+    if (!g || !cur || !msg || !down || !gain || !forget)
+        return GRAPH_NODE_NONE;
+    return node_add(g, OP_CTRL, (GraphNode *[]){ cur, msg, NULL, NULL },
+                    (TensorInfo *[]){ down, gain, forget, NULL }, NULL, 0);
+}
+
+GraphNode *graph_moe(Graph *g, GraphNode *cur,
+                     TensorInfo *gate_inp, TensorInfo *gate_up,
+                     TensorInfo *down, TensorInfo *exp_bias,
+                     TensorInfo *gate_scale, TensorInfo *down_scale,
+                     u32 n_exp, u32 n_used, u32 n_ff) {
+    if (!g || !cur || !gate_inp || !gate_up || !down || !n_exp || !n_used ||
+        !n_ff)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_exp, n_used, n_ff };
+    GraphNode *n = node_add(g, OP_MOE,
+                    (GraphNode *[]){ cur, NULL, NULL, NULL },
+                    (TensorInfo *[]){ gate_inp, gate_up, down, exp_bias },
+                    params, 3);
+    if (n) {
+        n->weights2[0] = gate_scale;
+        n->weights2[1] = down_scale;
+    }
+    return n;
+}
+
+GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate) {
+    if (!g || !a || !gate) return GRAPH_NODE_NONE;
+    return node_add(g, OP_SIGMOID_MUL,
+                    (GraphNode *[]){ a, gate, NULL, NULL }, NULL, NULL, 0);
+}
+
+static GraphNode *graph_copy(Graph *g, GraphNode *src, BackendType dst);
+
+GraphNode *graph_copy_to_cpu(Graph *g, GraphNode *src) {
+    if (!g || !src) return GRAPH_NODE_NONE;
+    return graph_copy(g, src, BACKEND_CPU);
+}
+
 GraphNode *graph_input(Graph *g, u32 n_tokens) {
     if (!g || n_tokens == 0) return GRAPH_NODE_NONE;
 
@@ -571,10 +693,8 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
             TensorInfo *w = node->weights[0];
             return (u32)(node->op == OP_MATMUL_T ? w->dim[1] : w->dim[0]);
         }
-        case OP_EMBED: {
-            TensorInfo *w = node->weights[0];
-            return (u32)(w->dim[0] == (i64)c->n_vocab ? w->dim[1] : w->dim[0]);
-        }
+        case OP_EMBED:
+            return c->n_embd;
         case OP_RMS_NORM:
             return (u32)node->weights[0]->n_element;
         case OP_RMS_NORM_HEADS:
@@ -588,7 +708,19 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
         case OP_MAMBA2_SCAN:
             return node->params[5];                     /* d_inner               */
         case OP_ATTN:
+        case OP_REL_ATTN:
             return c->n_head * c->head_dim;
+        case OP_MOE:
+        case OP_MIX:
+        case OP_CTRL:
+            return c->n_embd;
+        case OP_CONCAT:
+            return node->params[0] + node->params[1];
+        case OP_SHORT_CONV:
+            return node->params[2];             /* channels */
+        case OP_L2_NORM:
+        case OP_RMS_NORM_VEC_NW:
+        case OP_SIGMOID_MUL:
         default:
             return node->src[0] ? dims[node->src[0]->idx] : 0;
     }
@@ -652,9 +784,12 @@ static bool arena_plan(Graph *g, Session *s) {
     /* Sink marks and per-node output widths (mirrors graph_compute). */
     u32 sink[n_node], dims[n_node];
     for (u32 i = 0; i < n_node; i++) sink[i] = 1;
-    for (u32 j = 0; j < n_node; j++)
+    for (u32 j = 0; j < n_node; j++) {
         for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
             if (nodes[j]->src[k]) sink[nodes[j]->src[k]->idx] = 0;
+        for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+            if (nodes[j]->src2[k]) sink[nodes[j]->src2[k]->idx] = 0;
+    }
     for (u32 i = 0; i < n_node; i++)
         dims[i] = node_out_dim(nodes[i], dims, c);
 
@@ -671,12 +806,18 @@ static bool arena_plan(Graph *g, Session *s) {
     /* release[i] = index of the last node consuming node i. */
     u32 release[n_node];
     for (u32 i = 0; i < n_node; i++) release[i] = i;
-    for (u32 j = 0; j < n_node; j++)
+    for (u32 j = 0; j < n_node; j++) {
         for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
             if (nodes[j]->src[k]) {
                 u32 src = nodes[j]->src[k]->idx;
                 if (j > release[src]) release[src] = j;
             }
+        for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+            if (nodes[j]->src2[k]) {
+                u32 src = nodes[j]->src2[k]->idx;
+                if (j > release[src]) release[src] = j;
+            }
+    }
 
     /* Sweep: reclaim slots whose last consumer already ran, then give
      * the next node the smallest free chunk that fits (else extend).
@@ -807,6 +948,10 @@ static bool arch_can_rewind(const Session *s) {
 }
 
 static bool arch_uses_radix(const Session *s) {
+    /* Inkling-2 keeps KV/conv state in its own host slots; the generic
+     * radix cache cannot index them. */
+    if (s && s->en && s->en->model &&
+        s->en->model->arch == ARCH_INKLING2) return false;
     return arch_can_rewind(s) || graph_state_bytes((Session *)s) > 0;
 }
 
@@ -964,6 +1109,7 @@ static bool assign_backends(Graph *g, Session *s) {
     u32 L = s->cfg.n_layer;
     if (ngl < 0) ngl = 0;
     if ((u32)ngl > L) ngl = (int)L;
+
     s->n_gpu_layers = ngl;
 
     for (GraphNode *n = g->head; n; n = n->next) {
@@ -1051,6 +1197,15 @@ static const char *op_name(GraphOp op) {
         case OP_MAMBA2_CONV:    return "mamba2_conv";
         case OP_MAMBA2_SCAN:    return "mamba2_scan";
         case OP_SOFTCAP:        return "softcap";
+        case OP_L2_NORM:        return "l2_norm";
+        case OP_RMS_NORM_VEC_NW:return "rms_vec_nw";
+        case OP_CONCAT:         return "concat";
+        case OP_SHORT_CONV:     return "short_conv";
+        case OP_REL_ATTN:       return "rel_attn";
+        case OP_MIX:            return "mix";
+        case OP_CTRL:           return "ctrl";
+        case OP_MOE:            return "moe";
+        case OP_SIGMOID_MUL:    return "sigmoid_mul";
         case OP_H2D:            return "h2d";
         case OP_D2H:            return "d2h";
         default:                return "?";
@@ -1071,8 +1226,12 @@ void graph_drawer(const Graph *g) {
     for (const GraphNode *n = g->head; n; n = n->next) {
         bool used = false;
         for (const GraphNode *m = g->head; m && !used; m = m->next)
-            for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
-                if (m->src[k] == n) { used = true; break; }
+            {
+                for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+                    if (m->src[k] == n) { used = true; break; }
+                for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+                    if (m->src2[k] == n) { used = true; break; }
+            }
         if (!used) n_sink++;
     }
 
@@ -1119,8 +1278,12 @@ void graph_drawer(const Graph *g) {
     for (const GraphNode *n = g->head; n; n = n->next) {
         bool used = false;
         for (const GraphNode *m = g->head; m && !used; m = m->next)
-            for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
-                if (m->src[k] == n) { used = true; break; }
+            {
+                for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+                    if (m->src[k] == n) { used = true; break; }
+                for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+                    if (m->src2[k] == n) { used = true; break; }
+            }
         if (!used) printf(" %u(%s)", n->idx, op_name(n->op));
     }
     printf("\n\n");
@@ -1256,9 +1419,12 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
      * (Edges point strictly backward, so scanning all nodes is enough.) */
     u32 sink[n_node];
     for (u32 i = 0; i < n_node; i++) sink[i] = 1;
-    for (u32 j = 0; j < n_node; j++)
+    for (u32 j = 0; j < n_node; j++) {
         for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
             if (nodes[j]->src[k]) sink[nodes[j]->src[k]->idx] = 0;
+        for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++)
+            if (nodes[j]->src2[k]) sink[nodes[j]->src2[k]->idx] = 0;
+    }
 
     /* Elements per row of each node's output (float count). */
     u32 dims[n_node];

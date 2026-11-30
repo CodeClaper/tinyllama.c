@@ -51,6 +51,7 @@ typedef enum {
     GGUF_TYPE_F64      = 28,
     GGUF_TYPE_IQ1_M    = 29,
     GGUF_TYPE_BF16     = 30,
+    GGUF_TYPE_NVFP4    = 40,
 } GGUFType;
 
 typedef enum {
@@ -176,6 +177,7 @@ typedef enum {
     ARCH_FALCON,
     ARCH_FALCON_H1,
     ARCH_GEMMA3,
+    ARCH_INKLING2,
 } ModelArch;
 
 typedef enum {
@@ -470,6 +472,15 @@ typedef enum {
     OP_MAMBA2_CONV,     /* Mamba2 conv over the xBC slice of ssm_in      */
     OP_MAMBA2_SCAN,     /* Mamba2 selective scan + D + z gate            */
     OP_SOFTCAP,         /* out = tanh(x / cap) * cap  (Gemma logit cap)   */
+    OP_L2_NORM,         /* x * min(1, t / |x|) per vector, optional scale */
+    OP_RMS_NORM_VEC_NW, /* per-vector RMS norm without a weight           */
+    OP_CONCAT,          /* concatenate features of two row tensors        */
+    OP_SHORT_CONV,      /* causal depthwise conv (+ optional dynamic taps)*/
+    OP_REL_ATTN,        /* relative-bias attention with a sink            */
+    OP_MIX,             /* softmax mix over a bank of residual states     */
+    OP_CTRL,            /* gated low-rank loop message controller         */
+    OP_MOE,             /* sigmoid-routed SiTU mixture-of-experts         */
+    OP_SIGMOID_MUL,     /* out = a * sigmoid(b), element-wise             */
     OP_H2D,             /* copy a host activation slot to the device      */
     OP_D2H,             /* copy a device activation slot to the host      */
 } GraphOp;
@@ -481,7 +492,9 @@ typedef struct GraphNode {
                                                  * n_layer == final norm / head   */
     BackendType backend;                        /* where this node executes      */
     GraphNode   *src[GRAPH_NODE_MAX_SRC];       /* source nodes; NULL = unused */
+    GraphNode   *src2[GRAPH_NODE_MAX_SRC];      /* extra sources when 4 is not enough */
     TensorInfo  *weights[GRAPH_NODE_MAX_SRC];
+    TensorInfo  *weights2[2];                   /* extra weights (e.g. MoE scales) */
     u32         params[64 / sizeof(u32)];
     i64         ne[MAX_DIMS];                   /* number of elements */
     i64         nb[MAX_DIMS];                   /* stride in bytes:
