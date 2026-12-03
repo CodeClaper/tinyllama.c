@@ -199,12 +199,18 @@ For example, four simultaneous requests with two slots complete as two pairs, ea
            -fp 0.0                            # Frequency penalty (default: 0.0)
            -pp 0.0                            # Presence penalty (default: 0.0)
            -s "You are a helpful assistant."  # System prompt
+           -i "Who is Isaac Newton?"          # Direct input (one-shot, non-interactive)
 
 # With a custom system prompt
 ./src/chat -m model.gguf -s "You are a Python programming expert."
+
+# One-shot: answer a single prompt and exit
+./src/chat -m model.gguf -i "Who is Isaac Newton?"
 ```
 
 During the chat session, use `/clear` to reset the conversation and `/quit` to exit.
+Passing `-i` / `--input` skips the interactive loop, prints only the generated
+reply, and exits.
 
 ### Bench — Inference Benchmark
 

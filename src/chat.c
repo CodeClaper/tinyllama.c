@@ -24,6 +24,7 @@ typedef struct {
     int             nthread;
     int             n_gpu_layers;
     const char      *system;
+    const char      *input;
     bool            no_think;
 } ChatOptions;
 
@@ -40,6 +41,7 @@ static void usage(FILE *file, int exit_code) {
     fprintf(file, "  -nt | --no-thinking       <none>    Disable thinking mode\n");
     fprintf(file, "  -ngl| --n-gpu-layers      <int>     Layers on GPU (-1=auto, 0=CPU, default -1)\n");
     fprintf(file, "  -s  | --system            <string>  System input\n");
+    fprintf(file, "  -i  | --input             <string>  Direct user input (non-interactive, print result and exit)\n");
     fprintf(file, "  -t  | --temp              <float>   Temperature for sampling, default 0.8\n");
     fprintf(file, "  -tp | --topp              <float>   Top-p (nucleus) threshold, default 0.9\n");
     fprintf(file, "  -tk | --topk              <int>     Top-k sampling, default 40\n");
@@ -102,7 +104,8 @@ static ChatOptions parse_options(int argc, char *argv[]) {
         },
         .nthread = -1,
         .n_gpu_layers = -1,
-        .system = NULL
+        .system = NULL,
+        .input = NULL
     };
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -123,6 +126,7 @@ static ChatOptions parse_options(int argc, char *argv[]) {
         else if (!strcmp(arg, "-fp") || !strcmp(arg, "--frequency-penalty")) co.sample.frequency_penalty = parse_float(parse_arg(argc, argv, &i, arg));
         else if (!strcmp(arg, "-pp") || !strcmp(arg, "--presence-penalty")) co.sample.presence_penalty = parse_float(parse_arg(argc, argv, &i, arg));
         else if (!strcmp(arg, "-s")  || !strcmp(arg, "--system")) co.system = parse_arg(argc, argv, &i, arg);
+        else if (!strcmp(arg, "-i")  || !strcmp(arg, "--input")) co.input = parse_arg(argc, argv, &i, arg);
         else {
             fprintf(stderr, "Unknown option: %s.\n", arg);
             usage(stderr, 2);
@@ -198,15 +202,97 @@ static void strip_trailing(char *s) {
         s[--len] = '\0';
 }
 
-int main(int argc, char *argv[]) {
-    banner_print();
+/* Prefill prompt_tokens and stream the assistant reply.  Interactive mode
+ * dims the reasoning block and prints a timing summary; one-shot mode emits
+ * plain text so the result can be piped. */
+static void generate_reply(Session *session, Vocab *v, u32 *prompt_tokens,
+                           int n_prompt, u32 max_tokens, bool interactive) {
+    /* Forward pass: the batch is appended at the current position and
+     * the executor extends the session KV cache, so history is never
+     * recomputed. */
+    u32 room = session->ctx_size - session->n_tokens;
+    if (n_prompt > (int)room) {
+        fprintf(stderr, "Warning: prompt truncated to %u tokens (context full).\n", room);
+        n_prompt = (int)room;
+        if (n_prompt <= 0)
+            fatal(interactive ? "Context full — use /clear to reset" : "Context full");
+    }
+    double t_prefill = time_sec();
+    bool ok = graph_execute(session, prompt_tokens, (u32)n_prompt, session->logits);
+    if (!ok) fatal("Forward pass failed");
+    double prefill_dt = time_sec() - t_prefill;
+    double prompt_tok_s = prefill_dt > 0.0 ? (double)n_prompt / prefill_dt : 0.0;
 
+    /* Sample first token. */
+    u32 next_token = sample_token(session->logits, session->cfg.n_vocab, &session->sample,
+                                  session->tokens, session->n_tokens);
+    double ttft_ms = (time_sec() - t_prefill) * 1000.0;
+
+    /* Generate.  The opening  thinking lives in the prompt, so echo it
+     * here to keep the reasoning block visible in the transcript. */
+    u32 n_gen = 0;
+    double t0 = time_sec();
+    bool in_think = false;
+    if (!session->no_think && v->think_start_id != (i32)VOCAB_ID_NONE &&
+        next_token != (u32)v->eos_id) {
+        in_think = true;
+        char marker[64];
+        int mlen = vocab_think_start_text(v, marker, (int)sizeof(marker));
+        if (interactive) fputs("\033[2m", stdout);
+        fwrite(marker, 1, (size_t)mlen, stdout);
+        fflush(stdout);
+    }
+    for (u32 i = 0; i < max_tokens; i++) {
+        if (next_token == (u32)v->eos_id) break;
+        char dec[64];
+        int dlen = decode_token(session, v, next_token, dec, (int)sizeof(dec) - 1);
+        if (dlen > 0) {
+            dec[dlen] = '\0';
+            fputs(dec, stdout);
+            fflush(stdout);
+            if (in_think && next_token == (u32)v->think_end_id) {
+                if (interactive) fputs("\033[0m", stdout);
+                fflush(stdout);
+                in_think = false;
+            }
+        }
+        n_gen++;
+        /* Incremental decode: one new row at the current position;
+         * attention reads the cached history. */
+        if (session->n_tokens >= session->ctx_size) {
+            fprintf(stderr, "\n[context full — %s]\n",
+                    interactive ? "/clear to continue" : "stopped");
+            break;
+        }
+        if (!graph_execute(session, &next_token, 1, session->logits)) break;
+        next_token = sample_token(session->logits, session->cfg.n_vocab, &session->sample,
+                                   session->tokens, session->n_tokens);
+    }
+    if (in_think && interactive) {
+        fputs("\033[0m", stdout);
+        fflush(stdout);
+    }
+    if (interactive) {
+        double dt = time_sec() - t0;
+        double tok_s = dt > 0.0 ? (double)n_gen / dt : 0.0;
+        printf("\n[%u tokens, prompt %.1f tok/s, generation %.1f tok/s, TTFT %.1f ms]\n",
+               n_gen, prompt_tok_s, tok_s, ttft_ms);
+    } else {
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+}
+
+int main(int argc, char *argv[]) {
     /* Suppress INFO logs during chat to keep output clean. */
     slog_set_level(WARN);
 
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     if (argc < 2) usage(stderr, 4);
     ChatOptions co = parse_options(argc, argv);
+    bool interactive = co.input == NULL;
+
+    if (interactive) banner_print();
 
     /* Load model. */
     Engine *engine = engine_open(&co.engine);
@@ -227,7 +313,8 @@ int main(int argc, char *argv[]) {
     session->no_think         = co.no_think;
 
     /* Show what we loaded, like llama.cpp's CLI does. */
-    engine_print_info(engine, session, co.engine.model_path, false);
+    if (interactive)
+        engine_print_info(engine, session, co.engine.model_path, false);
 
     /* Warmup: build the graph, plan the arena and preload weights onto
      * the device backend so the first turn only pays compute. */
@@ -238,6 +325,31 @@ int main(int argc, char *argv[]) {
     u32 max_tokens = session->max_tokens > 0 ? session->max_tokens : 256;
     bool first_turn = true;
 
+    u32 prompt_tokens[4096];
+    int max_pt = (int)(sizeof(prompt_tokens) / sizeof(prompt_tokens[0]));
+
+    /* One-shot mode (-i / --input): run a single turn, print the result
+     * and exit without starting the interactive loop. */
+    if (!interactive) {
+        if (!utf8_valid(co.input, strlen(co.input)))
+            fatal("Invalid UTF-8 input");
+        if (co.input[0] == '\0')
+            fatal("Empty input");
+
+        int n_prompt = session->ops.chat_prompt(session, co.input, co.system,
+                                                prompt_tokens, max_pt);
+        if (n_prompt == 0) fatal("No valid tokens in input");
+        if (n_prompt >= max_pt)
+            fprintf(stderr, "Warning: prompt truncated to %d tokens.\n", max_pt);
+
+        generate_reply(session, v, prompt_tokens, n_prompt, max_tokens, false);
+
+        graph_free(session->graph);
+        session_free(session);
+        engine_close(engine);
+        return 0;
+    }
+
     /* Banner. */
     printf("Chat with %s. Type /quit to exit, /clear to reset.\n", engine->model->arch_name);
 
@@ -245,8 +357,6 @@ int main(int argc, char *argv[]) {
     linenoiseSetInputColor("\033[32m");
 
     char *input = NULL;
-    u32 prompt_tokens[4096];
-    int max_pt = (int)(sizeof(prompt_tokens) / sizeof(prompt_tokens[0]));
 
     FOREVER {
         if (!input) sfree(input);
@@ -283,73 +393,7 @@ int main(int argc, char *argv[]) {
         if (n_prompt >= max_pt)
             fprintf(stderr, "Warning: prompt truncated to %d tokens.\n", max_pt);
 
-        /* Forward pass: the batch is appended at the current position and
-         * the executor extends the session KV cache, so history is never
-         * recomputed. */
-        u32 room = session->ctx_size - session->n_tokens;
-        if (n_prompt > (int)room) {
-            fprintf(stderr, "Warning: prompt truncated to %u tokens (context full).\n", room);
-            n_prompt = (int)room;
-            if (n_prompt <= 0) fatal("Context full — use /clear to reset");
-        }
-        double t_prefill = time_sec();
-        bool ok = graph_execute(session, prompt_tokens, (u32)n_prompt, session->logits);
-        if (!ok) fatal("Forward pass failed");
-        double prefill_dt = time_sec() - t_prefill;
-        double prompt_tok_s = prefill_dt > 0.0 ? (double)n_prompt / prefill_dt : 0.0;
-
-        /* Sample first token. */
-        u32 next_token = sample_token(session->logits, session->cfg.n_vocab, &session->sample,
-                                      session->tokens, session->n_tokens);
-        double ttft_ms = (time_sec() - t_prefill) * 1000.0;
-
-        /* Generate.  The opening <think> lives in the prompt, so echo it
-         * here to keep the reasoning block visible in the transcript. */
-        u32 n_gen = 0;
-        double t0 = time_sec();
-        bool in_think = false;
-        if (!session->no_think && v->think_start_id != (i32)VOCAB_ID_NONE &&
-            next_token != (u32)v->eos_id) {
-            in_think = true;
-            char marker[64];
-            int mlen = vocab_think_start_text(v, marker, (int)sizeof(marker));
-            fputs("\033[2m", stdout);
-            fwrite(marker, 1, (size_t)mlen, stdout);
-            fflush(stdout);
-        }
-        for (u32 i = 0; i < max_tokens; i++) {
-            if (next_token == (u32)v->eos_id) break;
-            char dec[64];
-            int dlen = decode_token(session, v, next_token, dec, (int)sizeof(dec) - 1);
-            if (dlen > 0) {
-                dec[dlen] = '\0';
-                fputs(dec, stdout);
-                fflush(stdout);
-                if (in_think && next_token == (u32)v->think_end_id) {
-                    fputs("\033[0m", stdout);
-                    fflush(stdout);
-                    in_think = false;
-                }
-            }
-            n_gen++;
-            /* Incremental decode: one new row at the current position;
-             * attention reads the cached history. */
-            if (session->n_tokens >= session->ctx_size) {
-                fprintf(stderr, "\n[context full — /clear to continue]\n");
-                break;
-            }
-            if (!graph_execute(session, &next_token, 1, session->logits)) break;
-            next_token = sample_token(session->logits, session->cfg.n_vocab, &session->sample,
-                                       session->tokens, session->n_tokens);
-        }
-        if (in_think) {
-            fputs("\033[0m", stdout);
-            fflush(stdout);
-        }
-        double dt = time_sec() - t0;
-        double tok_s = dt > 0.0 ? (double)n_gen / dt : 0.0;
-        printf("\n[%u tokens, prompt %.1f tok/s, generation %.1f tok/s, TTFT %.1f ms]\n",
-               n_gen, prompt_tok_s, tok_s, ttft_ms);
+        generate_reply(session, v, prompt_tokens, n_prompt, max_tokens, true);
     }
 
     printf("Bye.\n");
