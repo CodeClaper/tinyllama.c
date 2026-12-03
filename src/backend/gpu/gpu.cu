@@ -592,11 +592,12 @@ __global__ void gemv_iq4_nl_kernel(const u8 *__restrict__ w,
  * and every weight byte is loaded exactly once.
  */
 
-#define GPU_Q4K_THREADS 256
+#define GPU_KQ_THREADS 256
 
 /* Quantise one activation row to int8, one 32-element group per warp.
- * dx[] holds the group scale and bs[] the signed int8 sum, both needed
- * because the Q4_K min term is constant over a whole group. */
+ * Besides the group scale, publish the signed int8 sum: the K-quant
+ * min term needs sum(q8) over each 32-element group, and computing it
+ * once here is cheaper than a second __dp4a per weight block. */
 __global__ void quantize_q8_32_kernel(const float *__restrict__ x,
                                       i8 *__restrict__ qx,
                                       float *__restrict__ dx,
@@ -624,29 +625,35 @@ __global__ void quantize_q8_32_kernel(const float *__restrict__ x,
         for (int o = 16; o > 0; o >>= 1)
             sum += __shfl_xor_sync(0xffffffffu, sum, o);
 
-        if (lane == 0) {
-            dx[blk] = d;
-            bs[blk] = sum;
-        }
+        if (lane == 0) { dx[blk] = d; bs[blk] = sum; }
     }
 }
 
-/* One warp per output row.  Each group of eight lanes owns one 64-byte
- * qs group (two 32-element sub-blocks); after the intra-group
- * reduction only the group leader applies the scales and accumulates,
- * and a final full-warp reduction sums the eight sub-blocks. */
-__global__ void gemv_q4k_dp4a_kernel(const u8 *__restrict__ w,
-                                     const i8 *__restrict__ qx,
-                                     const float *__restrict__ dx,
-                                     const int *__restrict__ bs,
-                                     float *__restrict__ y,
-                                     u64 rows, u64 cols) {
-    const u32 lane = threadIdx.x & 31u;
-    const u32 g    = lane >> 3;        /* qs group: 0..3               */
-    const u32 l    = lane & 7u;        /* 4-byte slice within a group  */
-    const u64 bpr  = cols >> 8;        /* 256-element Q4_K blocks/row  */
+/* Q4_K / Q5_K GEMV.  A warp processes eight 256-element blocks at once:
+ * each group of four lanes owns one block, and each lane owns one
+ * 32-element sub-block pair (both nibble halves of one qs group).  The
+ * 32-element dot is eight __dp4a instructions; the scale/min are applied
+ * once per sub-block, and the warp does a single reduction at the end
+ * of the row.  This is the same amount of int8 work as the old kernel
+ * but removes the per-block cross-lane shuffle chain and reads every
+ * weight byte exactly once. */
+template<int TYPE>
+__global__ void gemv_q45k_dp4a_kernel(const u8 *__restrict__ w,
+                                      const i8 *__restrict__ qx,
+                                      const float *__restrict__ dx,
+                                      const int *__restrict__ bs,
+                                      float *__restrict__ y,
+                                      u64 rows, u64 cols) {
+    const u32 lane  = threadIdx.x & 31u;
+    const u32 bi    = lane >> 2;       /* block within the 8-block group */
+    const u32 g     = lane & 3u;       /* qs group: 0..3                 */
+    const u32 sb_lo = 2u * g;
+    const u32 sb_hi = sb_lo + 1u;
+    const u64 bpr   = cols >> 8;       /* 256-element blocks/row         */
+    constexpr u32 BS     = (TYPE == GGUF_TYPE_Q4_K) ? 144u : 176u;
+    constexpr u32 QS_OFF = (TYPE == GGUF_TYPE_Q4_K) ? 16u  : 48u;
 
-    const i8    *xr = qx + (u64)blockIdx.y * cols;
+    const u8    *xr = (const u8 *)qx + (u64)blockIdx.y * cols;
     const float *dr = dx + (u64)blockIdx.y * (cols >> 5);
     const int   *br = bs + (u64)blockIdx.y * (cols >> 5);
     float       *yr = y  + (u64)blockIdx.y * rows;
@@ -655,44 +662,65 @@ __global__ void gemv_q4k_dp4a_kernel(const u8 *__restrict__ w,
          r < rows;
          r += (u64)gridDim.x * (blockDim.x >> 5)) {
         const u64 blk0 = (r * cols) >> 8;
-        float acc = 0.0f;
+        float acc_lo = 0.0f, acc_hi = 0.0f;
 
-        for (u64 b = 0; b < bpr; b++) {
-            const u8 *bp = w + (blk0 + b) * 144u;
+        for (u64 b0 = 0; b0 < bpr; b0 += 8u) {
+            const u64 b = b0 + bi;
+            if (b >= bpr) continue;
+
+            const u8 *bp = w + (blk0 + b) * BS;
             const float d    = f16_to_f32(ld_u16(bp));
             const float dmin = f16_to_f32(ld_u16(bp + 2));
 
-            const u32 sb_lo = 2u * g;
-            const u32 sb_hi = sb_lo + 1u;
             u8 sc_lo, mn_lo, sc_hi, mn_hi;
             q4k_scale_min(bp + 4, sb_lo, &sc_lo, &mn_lo);
             q4k_scale_min(bp + 4, sb_hi, &sc_hi, &mn_hi);
 
-            const u32 raw = *(const u32 *)(bp + 16u + g * 32u + 4u * l);
-            const u32 w_lo =  raw        & 0x0F0F0F0Fu;
-            const u32 w_hi = (raw >> 4)  & 0x0F0F0F0Fu;
-
+            /* All K-quant block offsets are 16-byte aligned, so the
+             * 32-byte qs / qh / activation groups are read with two
+             * vector loads instead of eight scalar ones. */
+            const uint4 *qsv = (const uint4 *)(bp + QS_OFF + g * 32u);
             const u64 xb = b << 8;
-            const u32 x_lo = *(const u32 *)(xr + xb + sb_lo * 32u + 4u * l);
-            const u32 x_hi = *(const u32 *)(xr + xb + sb_hi * 32u + 4u * l);
-
-            int ip_lo = __dp4a((int)w_lo, (int)x_lo, 0);
-            int ip_hi = __dp4a((int)w_hi, (int)x_hi, 0);
+            const uint4 *xlv = (const uint4 *)(xr + xb + sb_lo * 32u);
+            const uint4 *xhv = (const uint4 *)(xr + xb + sb_hi * 32u);
+            int dot_lo = 0, dot_hi = 0;
             #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
-                ip_lo += __shfl_down_sync(0xffffffffu, ip_lo, o, 8);
-                ip_hi += __shfl_down_sync(0xffffffffu, ip_hi, o, 8);
+            for (u32 k = 0; k < 2; k++) {
+                const uint4 wv  = qsv[k];
+                const uint4 xl  = xlv[k];
+                const uint4 xh  = xhv[k];
+                const u32 rw[4]  = { wv.x, wv.y, wv.z, wv.w };
+                const u32 xlw[4] = { xl.x, xl.y, xl.z, xl.w };
+                const u32 xhw[4] = { xh.x, xh.y, xh.z, xh.w };
+                u32 qhw[4] = { 0, 0, 0, 0 };
+                if constexpr (TYPE == GGUF_TYPE_Q5_K) {
+                    /* Q5_K carries the fifth bit in blk[16 + bc], one
+                     * bit per 32-element sub-block. */
+                    const uint4 qv = *(const uint4 *)(bp + 16u + k * 16u);
+                    qhw[0] = qv.x; qhw[1] = qv.y;
+                    qhw[2] = qv.z; qhw[3] = qv.w;
+                }
+                #pragma unroll
+                for (u32 j = 0; j < 4; j++) {
+                    u32 w_lo =  rw[j]       & 0x0F0F0F0Fu;
+                    u32 w_hi = (rw[j] >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (TYPE == GGUF_TYPE_Q5_K) {
+                        w_lo |= ((qhw[j] >> sb_lo) & 0x01010101u) << 4;
+                        w_hi |= ((qhw[j] >> sb_hi) & 0x01010101u) << 4;
+                    }
+                    dot_lo = __dp4a((int)w_lo, (int)xlw[j], dot_lo);
+                    dot_hi = __dp4a((int)w_hi, (int)xhw[j], dot_hi);
+                }
             }
 
-            if (l == 0) {
-                const u64 gb = (b << 3) + sb_lo;
-                acc += dr[gb]     * (d * (float)sc_lo * (float)ip_lo
-                                     - dmin * (float)mn_lo * (float)br[gb]);
-                acc += dr[gb + 1] * (d * (float)sc_hi * (float)ip_hi
-                                     - dmin * (float)mn_hi * (float)br[gb + 1]);
-            }
+            const u64 gb = (b << 3) + sb_lo;
+            acc_lo += dr[gb]     * (d * (float)sc_lo * (float)dot_lo
+                                    - dmin * (float)mn_lo * (float)br[gb]);
+            acc_hi += dr[gb + 1] * (d * (float)sc_hi * (float)dot_hi
+                                    - dmin * (float)mn_hi * (float)br[gb + 1]);
         }
 
+        float acc = acc_lo + acc_hi;
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1)
             acc += __shfl_down_sync(0xffffffffu, acc, o);
@@ -700,48 +728,159 @@ __global__ void gemv_q4k_dp4a_kernel(const u8 *__restrict__ w,
     }
 }
 
+/* Q6_K layout: each 16-element sub-block has its own i8 scale, and each
+ * lane owns eight contiguous elements, so a lane never straddles a
+ * sub-block.  We reconstruct the 6-bit values as 0..63 (int8-safe) and
+ * account for the -32 bias as -32*sum(x); both the dot and the sum are
+ * int8 __dp4a operations.  Again scales are applied per lane and the
+ * warp reduces once per row.
+ *
+ * SPLIT=2 puts two warps on one row (each handling every other 256-
+ * element block).  A small number of rows with a long K -- the FFN down
+ * projection is rows=hidden and cols=ffn -- otherwise leaves the card
+ * under-occupied, and the extra parallelism is worth the shared-memory
+ * merge.  SPLIT=1 is the wide-matrix case (LM head, QKV/FFN up/gate). */
+template<int SPLIT>
+__global__ void gemv_q6k_dp4a_kernel(const u8 *__restrict__ w,
+                                     const i8 *__restrict__ qx,
+                                     const float *__restrict__ dx,
+                                     float *__restrict__ y,
+                                     u64 rows, u64 cols) {
+    const u32 lane  = threadIdx.x & 31u;
+    const u32 warp  = threadIdx.x >> 5u;
+    const u32 pair  = warp / SPLIT;
+    const u32 split = warp % SPLIT;
+    const u32 rpb   = (blockDim.x >> 5) / SPLIT;
+    const u64 bpr   = cols >> 8;
+    const u32 half      = lane >> 4;             /* 128-element half   */
+    const u32 which     = (lane >> 2) & 3u;      /* 32-element group   */
+    const u32 l0        = (lane & 3u) * 8u;      /* 8-byte slice       */
+    const u32 ql_base   = half * 64u + ((which & 1u) << 5) + l0;
+    const u32 qh_base   = 128u + half * 32u + l0;
+    const u32 x_base    = lane * 8u;
+    const u32 q8_group  = lane >> 2;             /* one scale / 32 elems */
+    const u32 sb16      = lane >> 1;             /* one scale / 16 elems */
+    const u32 nib_shift = (which & 2u) ? 4u : 0u;
+    const u32 hi_shift  = which * 2u;
+    __shared__ float sh[GPU_KQ_THREADS / 32u];
+
+    const u8    *xr = (const u8 *)qx + (u64)blockIdx.y * cols;
+    const float *dr = dx + (u64)blockIdx.y * (cols >> 5);
+    float       *yr = y  + (u64)blockIdx.y * rows;
+
+    for (u64 base = (u64)blockIdx.x * rpb;
+         base < rows;
+         base += (u64)gridDim.x * rpb) {
+        const u64 r = base + pair;
+        float acc = 0.0f;
+
+        if (r < rows) {
+            const u64 blk0 = (r * cols) >> 8;
+            for (u64 b = split; b < bpr; b += SPLIT) {
+                const u8 *bp = w + (blk0 + b) * 210u;
+                const float d  = f16_to_f32(ld_u16(bp + 208));
+                const float sc = (float)(i8)bp[192u + sb16];
+                const float xd = dr[(b << 3) + q8_group];
+
+                const u64 ql = ld_u64(bp + ql_base);
+                const u64 qh = ld_u64(bp + qh_base);
+                /* Reconstruct four 6-bit values per 32-bit word with
+                 * byte masks: shifting a whole word by 4/2/6 moves each
+                 * byte's target bits into its low nibble and the mask
+                 * drops the bits that crossed in from the neighbouring
+                 * byte. */
+                const u32 q0 = (((u32)ql         >> nib_shift) & 0x0F0F0F0Fu)
+                             | ((((u32)qh         >> hi_shift) & 0x03030303u) << 4);
+                const u32 q1 = (((u32)(ql >> 32) >> nib_shift) & 0x0F0F0F0Fu)
+                             | ((((u32)(qh >> 32) >> hi_shift) & 0x03030303u) << 4);
+
+                const u64 xb = b << 8;
+                const u64 xw = ld_u64(xr + xb + x_base);
+                const u32 x0 = (u32)xw;
+                const u32 x1 = (u32)(xw >> 32);
+                const int dot = __dp4a((int)q0, (int)x0,
+                                       __dp4a((int)q1, (int)x1, 0));
+                const int sx  = __dp4a(0x01010101, (int)x0,
+                                       __dp4a(0x01010101, (int)x1, 0));
+                acc += d * sc * xd * ((float)dot - 32.0f * (float)sx);
+            }
+        }
+
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, o);
+
+        if constexpr (SPLIT == 1) {
+            if (lane == 0 && r < rows) yr[r] = acc;
+        } else {
+            if (lane == 0) sh[warp] = acc;
+            __syncthreads();
+            if (split == 0 && lane == 0 && r < rows)
+                yr[r] = sh[warp] + sh[warp + 1];
+            __syncthreads();
+        }
+    }
+}
+
 /* Persistent scratch for the activation quantisation.  cols is the
  * activation width (a few thousand), so these buffers are tiny and are
  * grown once per distinct width. */
-static i8    *g_q4k_qx = NULL; static u64 g_q4k_qx_n = 0;
-static float *g_q4k_dx = NULL; static u64 g_q4k_dx_n = 0;
-static int   *g_q4k_bs = NULL;
+static i8    *g_kq_qx = NULL; static u64 g_kq_qx_n = 0;
+static float *g_kq_dx = NULL; static u64 g_kq_dx_n = 0;
+static int   *g_kq_bs = NULL;
 
-static void q4k_scratch_free(void) {
-    if (g_q4k_qx) { cudaFree(g_q4k_qx); g_q4k_qx = NULL; }
-    if (g_q4k_dx) { cudaFree(g_q4k_dx); g_q4k_dx = NULL; }
-    if (g_q4k_bs) { cudaFree(g_q4k_bs); g_q4k_bs = NULL; }
-    g_q4k_qx_n = g_q4k_dx_n = 0;
+static void kq_scratch_free(void) {
+    if (g_kq_qx) { cudaFree(g_kq_qx); g_kq_qx = NULL; }
+    if (g_kq_dx) { cudaFree(g_kq_dx); g_kq_dx = NULL; }
+    if (g_kq_bs) { cudaFree(g_kq_bs); g_kq_bs = NULL; }
+    g_kq_qx_n = g_kq_dx_n = 0;
 }
 
-static void gpu_q4k_dp4a(const u8 *w, const float *x, float *y,
-                         u64 rows, u64 cols, u64 batch) {
+template<int TYPE>
+static void gpu_kquant_dp4a(const u8 *w, const float *x, float *y,
+                            u64 rows, u64 cols, u64 batch) {
     const u64 nblk_row = cols / 32u;
     const u64 nblk     = batch * nblk_row;
     const u64 nx       = batch * cols;
-    if (nx > g_q4k_qx_n) {
-        q4k_scratch_free();
-        CHECK(cudaMalloc(&g_q4k_qx, nx));
-        g_q4k_qx_n = nx;
+    if (nx > g_kq_qx_n) {
+        kq_scratch_free();
+        CHECK(cudaMalloc(&g_kq_qx, nx));
+        g_kq_qx_n = nx;
     }
-    if (nblk > g_q4k_dx_n) {
-        if (g_q4k_dx) cudaFree(g_q4k_dx);
-        if (g_q4k_bs) cudaFree(g_q4k_bs);
-        CHECK(cudaMalloc(&g_q4k_dx, nblk * sizeof(float)));
-        CHECK(cudaMalloc(&g_q4k_bs, nblk * sizeof(int)));
-        g_q4k_dx_n = nblk;
+    if (nblk > g_kq_dx_n) {
+        if (g_kq_dx) cudaFree(g_kq_dx);
+        if (g_kq_bs) cudaFree(g_kq_bs);
+        CHECK(cudaMalloc(&g_kq_dx, nblk * sizeof(float)));
+        CHECK(cudaMalloc(&g_kq_bs, nblk * sizeof(int)));
+        g_kq_dx_n = nblk;
     }
 
-    const u32 warps_per_block = GPU_Q4K_THREADS / 32u;
+    const u32 warps_per_block = GPU_KQ_THREADS / 32u;
     u64 qwant = (nblk + warps_per_block - 1) / warps_per_block;
     u32 qgrid = (u32)(qwant < 65535u ? qwant : 65535u);
-    quantize_q8_32_kernel<<<qgrid, GPU_Q4K_THREADS>>>(
-        x, g_q4k_qx, g_q4k_dx, g_q4k_bs, (u32)nblk);
+    quantize_q8_32_kernel<<<qgrid, GPU_KQ_THREADS>>>(
+        x, g_kq_qx, g_kq_dx, g_kq_bs, (u32)nblk);
     CHECK(cudaGetLastError());
 
-    dim3 grid((unsigned)((rows + 7) / 8), (unsigned)batch);
-    gemv_q4k_dp4a_kernel<<<grid, GPU_Q4K_THREADS>>>(
-        w, g_q4k_qx, g_q4k_dx, g_q4k_bs, y, rows, cols);
+    if constexpr (TYPE == GGUF_TYPE_Q6_K) {
+        /* Rows are few and K is long for the FFN down projection:
+         * two warps per row keeps the SMs busy. */
+        if (rows <= 4096 && cols >= 4096) {
+            const u32 rpb = GPU_KQ_THREADS / 32u / 2u;
+            dim3 grid((unsigned)((rows + rpb - 1) / rpb), (unsigned)batch);
+            gemv_q6k_dp4a_kernel<2><<<grid, GPU_KQ_THREADS>>>(
+                w, g_kq_qx, g_kq_dx, y, rows, cols);
+        } else {
+            const u32 rpb = GPU_KQ_THREADS / 32u;
+            dim3 grid((unsigned)((rows + rpb - 1) / rpb), (unsigned)batch);
+            gemv_q6k_dp4a_kernel<1><<<grid, GPU_KQ_THREADS>>>(
+                w, g_kq_qx, g_kq_dx, y, rows, cols);
+        }
+    } else {
+        dim3 grid((unsigned)((rows + 7) / 8), (unsigned)batch);
+        gemv_q45k_dp4a_kernel<TYPE><<<grid, GPU_KQ_THREADS>>>(
+            w, g_kq_qx, g_kq_dx, g_kq_bs, y, rows, cols);
+    }
     CHECK(cudaGetLastError());
 }
 
@@ -1881,13 +2020,14 @@ static void matmul_launch(const u8 *w, const float *x, float *y,
             return;
         }
     }
-    if constexpr (TYPE == GGUF_TYPE_Q4_K) {
+    if constexpr (TYPE == GGUF_TYPE_Q4_K || TYPE == GGUF_TYPE_Q5_K ||
+                  TYPE == GGUF_TYPE_Q6_K) {
         /* Quantise each activation row once, then run packed int8 MACs.
-         * Q4_K blocks are 256 elements, so cols must be block-aligned
+         * K-quant blocks are 256 elements, so cols must be block-aligned
          * or a block would straddle rows.  The transposed orientation
          * gathers columns, so it keeps the generic kernel. */
         if (!trans && cols % 256 == 0) {
-            gpu_q4k_dp4a(w, x, y, rows, cols, batch);
+            gpu_kquant_dp4a<TYPE>(w, x, y, rows, cols, batch);
             return;
         }
     }
@@ -2183,5 +2323,5 @@ void gpu_shutdown(void) {
     if (g_q8_d) { cudaFree(g_q8_d); g_q8_d = NULL; }
     g_q8_x_cap = 0;
     g_q8_d_cap = 0;
-    q4k_scratch_free();
+    kq_scratch_free();
 }

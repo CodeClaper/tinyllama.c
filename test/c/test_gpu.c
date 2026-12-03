@@ -176,7 +176,8 @@ static bool uses_dp4a(u32 type, u64 cols, u64 batch, bool trans) {
         if (batch >= 8) return cols % 32 == 0;
         return cols % 128 == 0;
     }
-    if (type == GGUF_TYPE_Q4_K)
+    if (type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q5_K ||
+        type == GGUF_TYPE_Q6_K)
         return batch < 16 && cols % 256 == 0;
     return false;
 }
@@ -268,7 +269,7 @@ static int check_decode_identity(TensorInfo *ti, u64 rows, u64 cols) {
     for (u64 i = 0; i < cols; i++)
         x[i] = (float)((int32_t)rng_next() % 2000001 - 1000000) / 1000000.0f;
 
-    /* The Q8_0 / Q4_K dp4a matvec quantizes the activation to int8
+    /* The Q8_0 / K-quant dp4a matvec quantizes the activation to int8
      * first; reproduce that here so the comparison isolates
      * mapping/decode errors rather than the intentional rounding. */
     const float *xe = x;
