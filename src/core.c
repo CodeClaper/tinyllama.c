@@ -575,6 +575,58 @@ bool model_get_f32(Model *m, const char *key, float *out) {
     return cursor_float(&c, out);
 }
 
+/* Build the candidate keys for an arch-prefixed metadata suffix. */
+static int model_arch_keys(Model *m, const char *suffix, char keys[2][160]) {
+    int n = 0;
+    const char *gpfx = arch_key_prefix(m->arch);
+    const char *pfx  = m->arch_name[0] ? m->arch_name : gpfx;
+    int len = snprintf(keys[n], 160, "%s.%s", pfx, suffix);
+    if (len > 0 && len < 160) n++;
+    if (strcmp(pfx, gpfx) != 0) {
+        len = snprintf(keys[n], 160, "%s.%s", gpfx, suffix);
+        if (len > 0 && len < 160) n++;
+    }
+    return n;
+}
+
+bool model_get_arch_i32(Model *m, const char *suffix, i32 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_i32(m, keys[i], out)) return true;
+    return false;
+}
+
+bool model_get_arch_i32_at(Model *m, const char *suffix, u32 idx, i32 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_i32_at(m, keys[i], idx, out)) return true;
+    return false;
+}
+
+bool model_get_arch_u64_at(Model *m, const char *suffix, u32 idx, u64 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_u64_at(m, keys[i], idx, out)) return true;
+    return false;
+}
+
+bool model_get_arch_f32(Model *m, const char *suffix, float *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_f32(m, keys[i], out)) return true;
+    return false;
+}
+
+u32 model_get_arch_u32(Model *m, const char *suffix, u32 def) {
+    i32 v;
+    if (model_get_arch_i32(m, suffix, &v) && v > 0) return (u32)v;
+    return def;
+}
+
 /* Detect the architecture from "general.architecture" and remember
  * the arch name string (e.g. "qwen35") for metadata key lookups. */
 static ModelArch model_detect_arch(Model *m) {

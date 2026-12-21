@@ -24,6 +24,14 @@ bool model_get_i32(Model *m, const char *key, i32 *out);
 bool model_get_i32_at(Model *m, const char *key, u32 idx, i32 *out);
 bool model_get_u64_at(Model *m, const char *key, u32 idx, u64 *out);
 bool model_get_f32(Model *m, const char *key, float *out);
+
+/* Arch-prefixed metadata helpers: try "<arch_name>.<suffix>" first,
+ * then the generic arch prefix (e.g. "qwen4", "qwen3"). */
+bool model_get_arch_i32(Model *m, const char *suffix, i32 *out);
+bool model_get_arch_i32_at(Model *m, const char *suffix, u32 idx, i32 *out);
+bool model_get_arch_u64_at(Model *m, const char *suffix, u32 idx, u64 *out);
+bool model_get_arch_f32(Model *m, const char *suffix, float *out);
+u32  model_get_arch_u32(Model *m, const char *suffix, u32 def);
 Model *model_load(const char *path);
 
 /* ---- Engine lifecycle ---- */
