@@ -83,6 +83,9 @@ qwen25.o: $(SRC_DIR)/model/qwen25.c $(SRC_DIR)/model/model.h $(SRC_DIR)/def.h
 qwen35.o: $(SRC_DIR)/model/qwen35.c $(SRC_DIR)/model/model.h $(SRC_DIR)/def.h
 	$(CC) $(CFLAGS) -I$(SRC_DIR) -c $(SRC_DIR)/model/qwen35.c -o $@
 
+qwen4exp.o: $(SRC_DIR)/model/qwen4exp.c $(SRC_DIR)/model/model.h $(SRC_DIR)/def.h $(SRC_DIR)/tool.h
+	$(CC) $(CFLAGS) -I$(SRC_DIR) -c $(SRC_DIR)/model/qwen4exp.c -o $@
+
 core.o: $(SRC_DIR)/core.c $(SRC_DIR)/core.h $(SRC_DIR)/def.h $(SRC_DIR)/model/model.h
 	$(CC) $(CFLAGS) -I$(SRC_DIR) -c $(SRC_DIR)/core.c -o $@
 
@@ -116,7 +119,7 @@ inkling2.o: $(SRC_DIR)/model/inkling2.c $(SRC_DIR)/model/model.h $(SRC_DIR)/def.
 tokenizer.o: $(SRC_DIR)/tokenizer.c $(SRC_DIR)/tokenizer.h $(SRC_DIR)/def.h $(SRC_DIR)/core.h
 	$(CC) $(CFLAGS) -I$(SRC_DIR) -c $(SRC_DIR)/tokenizer.c -o $@
 
-test_qwen25: c/test_qwen25.c qwen25.o qwen35.o llama.o deepseek.o falcon.o falcon_h1.o gemma3.o inkling2.o core.o quants.o cpu.o cpu_op.o pthreads.o mm.o asctx.o slog.o utils.o graph.o kvcache.o rax.o tokenizer.o tool.o $(GPU_LINK) $(METAL_LINK)
+test_qwen25: c/test_qwen25.c qwen25.o qwen35.o qwen4exp.o llama.o deepseek.o falcon.o falcon_h1.o gemma3.o inkling2.o core.o quants.o cpu.o cpu_op.o pthreads.o mm.o asctx.o slog.o utils.o graph.o kvcache.o rax.o tokenizer.o tool.o $(GPU_LINK) $(METAL_LINK)
 	$(CC) $(CFLAGS) -I$(SRC_DIR) $^ -o $@ $(LDFLAGS) -lm
 
 gpu.o: $(SRC_DIR)/backend/gpu/gpu.cu $(SRC_DIR)/backend/gpu/gpu.h $(SRC_DIR)/def.h
