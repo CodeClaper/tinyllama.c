@@ -18,6 +18,7 @@
 /* ---- Tensor dequant accessors ---- */
 float tensor_get_f32(TensorInfo *ti, u64 i);
 void  tensor_get_f32_batch(TensorInfo *ti, u64 i0, u64 nb, float *out);
+u32   tensor_other_dim(TensorInfo *ti, u32 known);
 
 /* ---- Model metadata access & loading ---- */
 TensorInfo *model_find_tensor(Model *m, const char *name);

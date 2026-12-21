@@ -141,6 +141,15 @@ void tensor_get_f32_batch(TensorInfo *ti, u64 i0, u64 nb, float *out) {
     gguf_dequant_batch(ti, i0, nb, out);
 }
 
+/* Return the other dimension of a 2-D tensor when one equals `known`. */
+u32 tensor_other_dim(TensorInfo *ti, u32 known) {
+    if (!ti || ti->ndim < 2) return 0;
+    u64 d0 = (u64)ti->dim[0], d1 = (u64)ti->dim[1];
+    if (d0 == known) return d1 > UINT32_MAX ? 0 : (u32)d1;
+    if (d1 == known) return d0 > UINT32_MAX ? 0 : (u32)d0;
+    return 0;
+}
+
 /* Byte cursor over the mmap'd model file: sequential, bounds-checked
  * reader.  base = mapped bytes, size = file size, post = current
  * read offset, error = first failure message (empty until an error). */
