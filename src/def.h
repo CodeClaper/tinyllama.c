@@ -173,6 +173,7 @@ typedef enum {
     ARCH_LLAMA,
     ARCH_QWEN2,
     ARCH_QWEN3,
+    ARCH_QWEN4EXP,
     ARCH_DEEPSEEK,
     ARCH_FALCON,
     ARCH_FALCON_H1,

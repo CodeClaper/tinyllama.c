@@ -348,6 +348,7 @@ static const char *arch_key_prefix(ModelArch arch) {
         case ARCH_LLAMA:     return "llama";
         case ARCH_QWEN2:     return "qwen2";
         case ARCH_QWEN3:     return "qwen3";
+        case ARCH_QWEN4EXP:  return "qwen4";
         case ARCH_DEEPSEEK:  return "deepseek2";
         case ARCH_FALCON:    return "falcon";
         case ARCH_FALCON_H1: return "falcon-h1";
@@ -523,6 +524,7 @@ static ModelArch model_detect_arch(Model *m) {
     if (key_streq(arch_name, "llama"))     return ARCH_LLAMA;
     if (key_streq(arch_name, "qwen2"))     return ARCH_QWEN2;
     if (key_streq(arch_name, "qwen35"))    return ARCH_QWEN3;
+    if (key_streq(arch_name, "qwen4exp"))  return ARCH_QWEN4EXP;
     if (key_streq(arch_name, "deepseek2")) return ARCH_DEEPSEEK;
     if (key_streq(arch_name, "falcon"))    return ARCH_FALCON;
     if (key_streq(arch_name, "falcon-h1")) return ARCH_FALCON_H1;
@@ -1054,6 +1056,14 @@ static const TensorMapEntry qwen2_tensor_map[] = {
     {TENSOR_OUTPUT_NORM, "output_norm.weight",  true},
 };
 
+static const TensorMapEntry qwen4exp_tensor_map[] = {
+    {TENSOR_TOKEN_EMBD,      "token_embd.weight",     true},
+    {TENSOR_OUTPUT,          "output.weight",         false},
+    {TENSOR_OUTPUT_HC_BASE,  "output_hc_down.weight", true},
+    {TENSOR_OUTPUT_HC_FN,    "output_hc_norm.weight", true},
+    {TENSOR_OUTPUT_HC_SCALE, "output_hc_up.weight",   true},
+};
+
 static const TensorMapEntry deepseek_tensor_map[] = {
     {TENSOR_TOKEN_EMBD,       "token_embd.weight",         true},
     {TENSOR_OUTPUT,           "output.weight",             true},
@@ -1208,6 +1218,7 @@ static const TensorMapEntry *arch_tensor_map(ModelArch arch, int *count) {
         {ARCH_LLAMA,    llama_tensor_map,    ARR_LEN(llama_tensor_map)},
         {ARCH_QWEN2,    qwen2_tensor_map,    ARR_LEN(qwen2_tensor_map)},
         {ARCH_QWEN3,    qwen2_tensor_map,    ARR_LEN(qwen2_tensor_map)},
+        {ARCH_QWEN4EXP, qwen4exp_tensor_map, ARR_LEN(qwen4exp_tensor_map)},
         {ARCH_DEEPSEEK, deepseek_tensor_map, ARR_LEN(deepseek_tensor_map)},
         {ARCH_FALCON_H1, falcon_h1_tensor_map, ARR_LEN(falcon_h1_tensor_map)},
         {ARCH_GEMMA3,   gemma3_tensor_map,   ARR_LEN(gemma3_tensor_map)},
@@ -2148,6 +2159,7 @@ Session *session_create(Engine *en, u32 ctx_size, u32 n_ubatch,
         case ARCH_LLAMA:     s->ops = llama_ops;     break;
         case ARCH_QWEN2:     s->ops = qwen25_ops;    break;
         case ARCH_QWEN3:     s->ops = qwen35_ops;    break;
+        case ARCH_QWEN4EXP:  s->ops = qwen4exp_ops;  break;
         case ARCH_DEEPSEEK:  s->ops = deepseek_ops;  break;
         case ARCH_FALCON:    s->ops = falcon_ops;    break;
         case ARCH_FALCON_H1: s->ops = falcon_h1_ops; break;
