@@ -651,9 +651,9 @@ static ModelArch model_detect_arch(Model *m) {
 }
 
 /* Find a tensor by name, or NULL. */
-static TensorInfo *model_find_tensor(Model *m, char *name) {
+TensorInfo *model_find_tensor(Model *m, const char *name) {
     for (u64 i = 0; i < m->n_tensor; i++) {
-        if (key_streq(m->tensor[i].key, name))
+        if (key_streq(m->tensor[i].key, (char *)name))
             return &m->tensor[i];
     }
     return NULL;
