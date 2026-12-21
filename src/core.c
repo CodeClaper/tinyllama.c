@@ -504,6 +504,69 @@ bool model_get_i32_at(Model *m, const char *key, u32 idx, i32 *out) {
     return false;
 }
 
+/* Read one element of an integer array metadata value as u64
+ * (u8/i8/u16/i16/u32/i32/u64/i64/bool).  Used for 64-bit PLE tables. */
+bool model_get_u64_at(Model *m, const char *key, u32 idx, u64 *out) {
+    ArrayRef a;
+    if (!model_get_array(m, (char *)key, &a)) return false;
+    if (idx >= a.len) return false;
+
+    Cursor c = cursor_at(m->map, m->size, a.data_pos);
+    for (u32 i = 0; i <= idx; i++) {
+        u64 v;
+        switch (a.type) {
+            case GGUF_VALUE_UINT8:
+            case GGUF_VALUE_BOOL: {
+                u8 x;
+                if (!cursor_read(&c, &x, 1)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT8: {
+                i8 x;
+                if (!cursor_read(&c, &x, 1)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT16: {
+                u16 x;
+                if (!cursor_read(&c, &x, 2)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT16: {
+                i16 x;
+                if (!cursor_read(&c, &x, 2)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT32: {
+                u32 x;
+                if (!cursor_read(&c, &x, 4)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT32: {
+                i32 x;
+                if (!cursor_i32(&c, &x)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT64:
+            case GGUF_VALUE_INT64: {
+                u64 x;
+                if (!cursor_read(&c, &x, 8)) return false;
+                v = x;
+                break;
+            }
+            default:
+                return false;
+        }
+        if (i == idx) { *out = v; return true; }
+    }
+    return false;
+}
+
 /* Read an f32-typed metadata value. */
 bool model_get_f32(Model *m, const char *key, float *out) {
     KV *kv = model_find_kv(m, (char *)key);
