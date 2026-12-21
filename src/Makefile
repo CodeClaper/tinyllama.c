@@ -56,13 +56,13 @@ endif
 
 OBJS = server.o core.o quants.o mm.o slog.o utils.o el.o anet.o http.o graph.o \
        tokenizer.o sampler.o pthreads.o kvcache.o rax.o asctx.o linenoise.o tool.o \
-       model/llama.o model/qwen25.o model/qwen35.o model/deepseek.o model/falcon.o \
+       model/llama.o model/qwen25.o model/qwen35.o model/qwen4exp.o model/deepseek.o model/falcon.o \
        model/falcon_h1.o model/gemma3.o model/inkling2.o \
        backend/cpu/cpu.o backend/cpu/cpu_op.o $(GPU_OBJS) $(METAL_OBJS)
 
 MAIN_OBJS = core.o quants.o mm.o slog.o utils.o graph.o \
               tokenizer.o sampler.o pthreads.o kvcache.o rax.o asctx.o linenoise.o tool.o \
-              model/llama.o model/qwen25.o model/qwen35.o model/deepseek.o model/falcon.o \
+              model/llama.o model/qwen25.o model/qwen35.o model/qwen4exp.o model/deepseek.o model/falcon.o \
               model/falcon_h1.o model/gemma3.o model/inkling2.o \
               backend/cpu/cpu.o backend/cpu/cpu_op.o $(GPU_OBJS) $(METAL_OBJS)
 
@@ -133,6 +133,9 @@ model/qwen25.o: model/qwen25.c model/model.h def.h tool.h
 
 model/qwen35.o: model/qwen35.c model/model.h def.h tool.h
 	$(CC) $(CFLAGS) -c model/qwen35.c -o $@
+
+model/qwen4exp.o: model/qwen4exp.c model/model.h core.h def.h tokenizer.h tool.h
+	$(CC) $(CFLAGS) -c model/qwen4exp.c -o $@
 
 model/deepseek.o: model/deepseek.c model/model.h def.h
 	$(CC) $(CFLAGS) -c model/deepseek.c -o $@
