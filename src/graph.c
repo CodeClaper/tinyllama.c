@@ -68,8 +68,18 @@ static int op_stat_class(GraphOp op) {
         case OP_SSM_CONV:
         case OP_SSM_DELTA:
         case OP_MAMBA2_CONV:
-        case OP_MAMBA2_SCAN:    return ST_SSM;
-        default:                return ST_OTHER;
+        case OP_MAMBA2_SCAN:       return ST_SSM;
+        case OP_RMS_NORM_GROUPS:  return ST_RMS;
+        case OP_BMM:              return ST_MM;
+        case OP_BROADCAST_MUL:    return ST_BIN;
+        case OP_SIGMOID:
+        case OP_SIGNED_SQRT:
+        case OP_GROUP_REDUCE:
+        case OP_TOPK:
+        case OP_GATHER_ROWS:
+        case OP_WEIGHTED_SUM:
+        case OP_NARROW:           return ST_OTHER;
+        default:                  return ST_OTHER;
     }
 }
 
@@ -309,6 +319,90 @@ GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate) {
                     (GraphNode *[]){ a, gate, NULL, NULL }, NULL, NULL, 0);
 }
 
+GraphNode *graph_rms_norm_groups(Graph *g, GraphNode *src, TensorInfo *weight,
+                                 u32 n_groups, u32 group_size) {
+    if (!g || !src || n_groups == 0 || group_size == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_groups, group_size };
+    return node_add(g, OP_RMS_NORM_GROUPS,
+                    (GraphNode *[]){ src, NULL, NULL, NULL },
+                    (TensorInfo *[]){ weight, NULL, NULL, NULL }, params, 2);
+}
+
+/* mode: 0=sum, 1=mean; axis: 0=within each group, 1=across groups. */
+GraphNode *graph_group_reduce(Graph *g, GraphNode *src, u32 n_groups,
+                              u32 group_size, u32 mode, u32 axis) {
+    if (!g || !src || n_groups == 0 || group_size == 0 || mode > 1 || axis > 1)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_groups, group_size, mode, axis };
+    return node_add(g, OP_GROUP_REDUCE,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, params, 4);
+}
+
+GraphNode *graph_sigmoid(Graph *g, GraphNode *src) {
+    if (!g || !src) return GRAPH_NODE_NONE;
+    return node_add(g, OP_SIGMOID,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, NULL, 0);
+}
+
+GraphNode *graph_signed_sqrt(Graph *g, GraphNode *src) {
+    if (!g || !src) return GRAPH_NODE_NONE;
+    return node_add(g, OP_SIGNED_SQRT,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, NULL, 0);
+}
+
+GraphNode *graph_broadcast_mul(Graph *g, GraphNode *gates, GraphNode *values,
+                               u32 n_gates, u32 n_values) {
+    if (!g || !gates || !values || n_gates == 0 || n_values == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_gates, n_values };
+    return node_add(g, OP_BROADCAST_MUL,
+                    (GraphNode *[]){ gates, values, NULL, NULL }, NULL, params, 2);
+}
+
+/* Output is packed: [k float values][k u32 indices] per input row. */
+GraphNode *graph_topk(Graph *g, GraphNode *src, u32 k) {
+    if (!g || !src || k == 0) return GRAPH_NODE_NONE;
+    u32 params[] = { k };
+    return node_add(g, OP_TOPK,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, params, 1);
+}
+
+GraphNode *graph_gather_rows(Graph *g, GraphNode *ids, TensorInfo *table,
+                             u32 ids_per_row, u32 row_dim) {
+    if (!g || !ids || !table || ids_per_row == 0 || row_dim == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { ids_per_row, row_dim };
+    return node_add(g, OP_GATHER_ROWS,
+                    (GraphNode *[]){ ids, NULL, NULL, NULL },
+                    (TensorInfo *[]){ table, NULL, NULL, NULL }, params, 2);
+}
+
+GraphNode *graph_bmm(Graph *g, GraphNode *a, GraphNode *b,
+                     u32 m, u32 k, u32 n, bool trans_a, bool trans_b) {
+    if (!g || !a || !b || m == 0 || k == 0 || n == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { m, k, n, trans_a ? 1u : 0u, trans_b ? 1u : 0u };
+    return node_add(g, OP_BMM,
+                    (GraphNode *[]){ a, b, NULL, NULL }, NULL, params, 5);
+}
+
+GraphNode *graph_weighted_sum(Graph *g, GraphNode *slots,
+                              GraphNode *weights, u32 n_slots, u32 out_dim) {
+    if (!g || !slots || !weights || n_slots == 0 || out_dim == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_slots, out_dim };
+    return node_add(g, OP_WEIGHTED_SUM,
+                    (GraphNode *[]){ slots, weights, NULL, NULL }, NULL, params, 2);
+}
+
+GraphNode *graph_narrow(Graph *g, GraphNode *src, u32 offset, u32 length) {
+    if (!g || !src || length == 0) return GRAPH_NODE_NONE;
+    u32 params[] = { offset, length };
+    return node_add(g, OP_NARROW,
+                    (GraphNode *[]){ src, NULL, NULL, NULL }, NULL, params, 2);
+}
+
 static GraphNode *graph_copy(Graph *g, GraphNode *src, BackendType dst);
 
 GraphNode *graph_copy_to_cpu(Graph *g, GraphNode *src) {
@@ -536,6 +630,13 @@ GraphNode *graph_attn(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
     return node_add(g, OP_ATTN, (GraphNode *[]){ q, k, v, NULL }, NULL, params, 2);
 }
 
+GraphNode *graph_attn_mask(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
+                           GraphNode *mask, u32 layer, u32 window) {
+    if (!g || !q || !k || !v || !mask) return GRAPH_NODE_NONE;
+    u32 params[] = { layer, window };
+    return node_add(g, OP_ATTN, (GraphNode *[]){ q, k, v, mask }, NULL, params, 2);
+}
+
 GraphNode *graph_rope(Graph *g, GraphNode *src, float theta,
                       u32 n_heads, u32 head_dim, u32 rope_dim) {
     if (!g || !src) return GRAPH_NODE_NONE;
@@ -707,6 +808,22 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
             return node->params[2] + 2 * node->params[3] * node->params[4];
         case OP_MAMBA2_SCAN:
             return node->params[5];                     /* d_inner               */
+        case OP_RMS_NORM_GROUPS:
+            return node->params[0] * node->params[1];
+        case OP_GROUP_REDUCE:
+            return node->params[3] ? node->params[1] : node->params[0];
+        case OP_BROADCAST_MUL:
+            return node->params[0] * node->params[1];
+        case OP_TOPK:
+            return 2 * node->params[0];                 /* values + indices     */
+        case OP_GATHER_ROWS:
+            return node->params[0] * node->params[1];
+        case OP_BMM:
+            return node->params[0] * node->params[2];   /* m * n                */
+        case OP_WEIGHTED_SUM:
+            return node->params[1];                     /* out_dim              */
+        case OP_NARROW:
+            return node->params[1];                     /* length               */
         case OP_ATTN:
         case OP_REL_ATTN:
             return c->n_head * c->head_dim;
@@ -1206,6 +1323,16 @@ static const char *op_name(GraphOp op) {
         case OP_CTRL:           return "ctrl";
         case OP_MOE:            return "moe";
         case OP_SIGMOID_MUL:    return "sigmoid_mul";
+        case OP_RMS_NORM_GROUPS:return "rms_groups";
+        case OP_GROUP_REDUCE:   return "group_reduce";
+        case OP_SIGMOID:        return "sigmoid";
+        case OP_SIGNED_SQRT:    return "signed_sqrt";
+        case OP_BROADCAST_MUL:  return "broadcast_mul";
+        case OP_TOPK:           return "topk";
+        case OP_GATHER_ROWS:    return "gather_rows";
+        case OP_BMM:            return "bmm";
+        case OP_WEIGHTED_SUM:   return "weighted_sum";
+        case OP_NARROW:         return "narrow";
         case OP_H2D:            return "h2d";
         case OP_D2H:            return "d2h";
         default:                return "?";

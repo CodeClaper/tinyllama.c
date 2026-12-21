@@ -76,6 +76,26 @@ GraphNode *graph_moe(Graph *g, GraphNode *cur,
                      u32 n_exp, u32 n_used, u32 n_ff);
 GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate);
 
+/* Generic atomic tensor primitives used by newer architectures. */
+GraphNode *graph_rms_norm_groups(Graph *g, GraphNode *src, TensorInfo *weight,
+                                 u32 n_groups, u32 group_size);
+GraphNode *graph_group_reduce(Graph *g, GraphNode *src, u32 n_groups,
+                              u32 group_size, u32 mode, u32 axis);
+GraphNode *graph_sigmoid(Graph *g, GraphNode *src);
+GraphNode *graph_signed_sqrt(Graph *g, GraphNode *src);
+GraphNode *graph_broadcast_mul(Graph *g, GraphNode *gates, GraphNode *values,
+                               u32 n_gates, u32 n_values);
+GraphNode *graph_topk(Graph *g, GraphNode *src, u32 k);
+GraphNode *graph_gather_rows(Graph *g, GraphNode *ids, TensorInfo *table,
+                             u32 ids_per_row, u32 row_dim);
+GraphNode *graph_bmm(Graph *g, GraphNode *a, GraphNode *b,
+                     u32 m, u32 k, u32 n, bool trans_a, bool trans_b);
+GraphNode *graph_weighted_sum(Graph *g, GraphNode *slots,
+                              GraphNode *weights, u32 n_slots, u32 out_dim);
+GraphNode *graph_narrow(Graph *g, GraphNode *src, u32 offset, u32 length);
+GraphNode *graph_attn_mask(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
+                           GraphNode *mask, u32 layer, u32 window);
+
 /* Explicit boundary copy used by architectures that bank checkpoints
  * across an offload split. */
 GraphNode *graph_copy_to_cpu(Graph *g, GraphNode *src);

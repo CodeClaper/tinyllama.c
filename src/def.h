@@ -525,6 +525,19 @@ typedef enum {
     OP_CTRL,            /* gated low-rank loop message controller         */
     OP_MOE,             /* sigmoid-routed SiTU mixture-of-experts         */
     OP_SIGMOID_MUL,     /* out = a * sigmoid(b), element-wise             */
+
+    /* Generic atomic tensor primitives (architecture-neutral). */
+    OP_RMS_NORM_GROUPS, /* grouped RMSNorm with optional per-element gamma */
+    OP_GROUP_REDUCE,    /* sum/mean within or across groups               */
+    OP_SIGMOID,         /* out = sigmoid(x)                               */
+    OP_SIGNED_SQRT,     /* out = sign(x) * sqrt(|x|)                      */
+    OP_BROADCAST_MUL,   /* outer/broadcast product [G] x [D] -> [G*D]     */
+    OP_TOPK,            /* top-k scores -> packed values + u32 indices    */
+    OP_GATHER_ROWS,     /* gather table rows by u32 indices               */
+    OP_BMM,             /* activation x activation batched matmul         */
+    OP_WEIGHTED_SUM,    /* weighted reduction over slot dimension         */
+    OP_NARROW,          /* narrow a row tensor (byte/column slice)        */
+
     OP_H2D,             /* copy a host activation slot to the device      */
     OP_D2H,             /* copy a device activation slot to the host      */
 } GraphOp;
