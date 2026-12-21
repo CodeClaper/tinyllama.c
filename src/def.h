@@ -133,6 +133,7 @@ typedef struct {
     u64 n_element;
     u64 bytes;
     u64 padded_dim; /* padded last-dimension stride for quantised types */
+    u32 shard;      /* index into Model.shards owning this tensor */
 } TensorInfo;
 
 typedef struct {
@@ -233,6 +234,14 @@ typedef struct {
     int fd;
     u64 size;
     u8  *map;
+} ModelShard;
+
+typedef struct {
+    int fd;
+    u64 size;
+    u8  *map;
+    ModelShard *shards;
+    u64 n_shard;
     u32 version;
     u64 n_kv;
     u64 n_tensor;
