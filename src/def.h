@@ -7,7 +7,8 @@
 
 #define MAX_DIMS        8
 #define VOCAB_ID_NONE   ((u32)-1)
-#define DEFAULT_EPS     (1e-6f)
+#define DEFAULT_EPS        (1e-6f)
+#define DEFAULT_ROPE_THETA (10000000.0f)
 #define INT64CONST(x)   (x##L)
 #define UINT64CONST(x)  (x##UL)
 

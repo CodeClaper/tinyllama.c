@@ -70,15 +70,9 @@ static bool qwen25_init(Session *s) {
     ws->hb  = scalloc((u64)ws->ffn_hidden, sizeof(float));
     ws->hb2 = scalloc((u64)ws->ffn_hidden, sizeof(float));
 
-    /* Read rope theta from metadata (default 1e6 for Qwen2). */
-    ws->rope_theta = 1000000.0f;
-    {
-        const char *pfx = s->en->model->arch_name[0]
-                          ? s->en->model->arch_name : "qwen2";
-        char k[96];
-        if (snprintf(k, sizeof(k), "%s.rope.freq_base", pfx) > 0)
-            model_get_f32(s->en->model, k, &ws->rope_theta);
-    }
+    /* Read rope theta from metadata. */
+    ws->rope_theta = DEFAULT_ROPE_THETA;
+    model_get_arch_f32(s->en->model, "rope.freq_base", &ws->rope_theta);
 
     slog(INFO, "Qwen2 init: n_embd=%u n_head=%u n_kv_head=%u head_dim=%u kv_head_dim=%u "
          "n_layer=%u n_vocab=%u ctx_size=%u",

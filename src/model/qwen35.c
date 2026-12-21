@@ -116,8 +116,8 @@ static bool qwen35_init(Session *s) {
     ws->hb  = scalloc((u64)ws->ffn_hidden, sizeof(float));
     ws->hb2 = scalloc((u64)ws->ffn_hidden, sizeof(float));
 
-    /* Read rope theta from metadata (default 1e6 for Qwen2). */
-    ws->rope_theta = 1000000.0f;
+    /* Read rope theta from metadata. */
+    ws->rope_theta = DEFAULT_ROPE_THETA;
     (void)model_get_arch_f32(s->en->model, "rope.freq_base", &ws->rope_theta);
 
     /* ---- SSM (Gated DeltaNet) geometry ----

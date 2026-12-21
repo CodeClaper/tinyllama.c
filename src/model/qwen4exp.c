@@ -150,7 +150,7 @@ static bool qwen4exp_init(Session *s) {
     ws->v          = scalloc((u64)kv_dim, sizeof(float));
     ws->scores     = scalloc((u64)s->ctx_size, sizeof(float));
 
-    ws->rope_theta = 10000000.0f;
+    ws->rope_theta = DEFAULT_ROPE_THETA;
     (void)model_get_arch_f32(m, "rope.freq_base", &ws->rope_theta);
     ws->rms_eps = DEFAULT_EPS;
     if (model_get_arch_f32(m, "attention.layer_norm_rms_epsilon", &f32))
