@@ -847,6 +847,31 @@ static bool metal_op_ssm_conv(OpCtx *c) {
     return true;
 }
 
+/* OP_SSM_CONV_PLE */
+static bool metal_op_ssm_conv_ple(OpCtx *c) {
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    const void *host = c->g->state[st];
+    if (!host) return false;
+    size_t hist = (size_t)(ck > 1 ? (ck - 1) * dil : 0);
+    size_t sn = (hist ? hist : 1) * c->od * sizeof(float);
+    id<MTLBuffer> state = state_get(host, sn, c->pos == 0);
+    id<MTLBuffer> cw = weight_f32(c->node->weights[0]);
+    if (!state || !cw) return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(5 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = c->od; p[1] = ck; p[2] = dil; p[3] = c->r; p[4] = c->base;
+    id<MTLBuffer> bufs[5] = { src, dst, cw, state, g_args };
+    NSUInteger    offs[5] = { soff, doff, 0, 0, aoff };
+    dispatch("op_ssm_conv_ple", bufs, offs, 5, 1);
+    return true;
+}
+
 /* OP_SSM_DELTA */
 static bool metal_op_ssm_delta(OpCtx *c) {
     u32 st = op_param(c, 0), n_v = op_param(c, 1);
@@ -999,6 +1024,7 @@ bool metal_graph_op(OpCtx *c) {
         case OP_ROPE_NORM:      return metal_op_rope_norm(c);
         case OP_SIGMOID_GATE:   return metal_op_sigmoid_gate(c);
         case OP_SSM_CONV:       return metal_op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return metal_op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return metal_op_ssm_delta(c);
         case OP_ATTN:           return metal_op_attn(c);
         /* Data-dependent Inkling ops run on the host; Metal's shared

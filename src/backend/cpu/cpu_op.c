@@ -1024,6 +1024,45 @@ static bool op_ssm_conv(OpCtx *c) {
     return true;
 }
 
+static bool op_ssm_conv_ple(OpCtx *c) {
+    /* Dilated depthwise causal conv1d (PLE n-gram conv): tap k reads
+     * raw input at lag (kernel - 1 - k) * dilation.  The state holds
+     * the last (kernel - 1) * dilation raw input rows, oldest first. */
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    float *state = (float *)c->g->state[st];
+    float *src   = op_src(c, 0);
+    u32 channels = c->od;
+    u32 hist     = (ck - 1) * dil;
+    float *cw    = smalloc((u64)ck * channels * sizeof(float));
+    if (!cw) return false;
+    tensor_get_f32_batch(c->node->weights[0], 0, (u64)ck * channels, cw);
+
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * channels;
+        float *dp = c->dst + (u64)p * channels;
+        for (u32 ch = 0; ch < channels; ch++) {
+            float sum = 0.0f;
+            for (u32 k = 0; k < ck; k++) {
+                float x = (k == ck - 1)
+                        ? sp[ch]
+                        : state[(u64)k * dil * channels + ch];
+                sum += x * cw[(u64)ch * ck + k];
+            }
+            dp[ch] = sum;
+        }
+        if (hist > 0) {
+            if (hist > 1)
+                memmove(state, state + channels,
+                        (u64)(hist - 1) * channels * sizeof(float));
+            memcpy(state + (u64)(hist - 1) * channels, sp,
+                   (u64)channels * sizeof(float));
+        }
+    }
+    sfree(cw);
+    return true;
+}
+
 static bool op_ssm_delta(OpCtx *c) {
     /* Gated DeltaNet recurrence.  Sequential over rows by construction:
      * each row advances the recurrent state. */
@@ -1375,6 +1414,7 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_ROPE_NORM:      return op_rope_norm(c);
         case OP_SIGMOID_GATE:   return op_sigmoid_gate(c);
         case OP_SSM_CONV:       return op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return op_ssm_delta(c);
         case OP_MAMBA2_CONV:    return op_mamba2_conv(c);
         case OP_MAMBA2_SCAN:    return op_mamba2_scan(c);

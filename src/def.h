@@ -512,6 +512,7 @@ typedef enum {
     OP_BIAS,            /* out = x + bias      (per-row over weight)      */
     OP_ATTN,            /* out = attn(q, k, v) (causal multi-head, GQA)   */
     OP_SSM_CONV,        /* depthwise causal conv1d (Gated DeltaNet)       */
+    OP_SSM_CONV_PLE,/* depthwise causal conv1d with dilation (PLE)    */
     OP_SSM_DELTA,       /* gated delta recurrence (Gated DeltaNet)       */
     OP_MAMBA2_CONV,     /* Mamba2 conv over the xBC slice of ssm_in      */
     OP_MAMBA2_SCAN,     /* Mamba2 selective scan + D + z gate            */

@@ -114,6 +114,8 @@ GraphNode *graph_softcap(Graph *g, GraphNode *src, float cap);
 GraphNode *graph_bias(Graph *g, GraphNode *src, TensorInfo *bias);
 GraphNode *graph_sigmoid_gate(Graph *g, GraphNode *a, GraphNode *gate, u32 n_heads, u32 head_dim);
 GraphNode *graph_ssm_conv(Graph *g, GraphNode *src, TensorInfo *weight, u32 state, u32 kernel);
+GraphNode *graph_ssm_conv_ple(Graph *g, GraphNode *src, TensorInfo *weight,
+                                  u32 state, u32 kernel, u32 dilation);
 GraphNode *graph_ssm_delta(Graph *g, const GraphSsmDelta *args);
 GraphNode *graph_mamba2_conv(Graph *g, GraphNode *src, TensorInfo *weight,
                              TensorInfo *bias, u32 state, u32 kernel,

@@ -1504,6 +1504,43 @@ kernel void op_ssm_conv(device const float *src [[buffer(0)]],
     }
 }
 
+/* OP_SSM_CONV_PLE: args [od, ck, dil, r, base]; rows sequential,
+ * state holds (ck-1)*dil raw input rows oldest first. */
+kernel void op_ssm_conv_ple(device const float *src [[buffer(0)]],
+                                device float *dst [[buffer(1)]],
+                                device const float *cw [[buffer(2)]],
+                                device float *state [[buffer(3)]],
+                                device const uint32_t *a [[buffer(4)]],
+                                uint tid [[thread_position_in_threadgroup]],
+                                uint tptg [[threads_per_threadgroup]]) {
+    uint od = a[0], ck = a[1], dil = a[2], r = a[3], base = a[4];
+    uint hist = (ck - 1) * dil;
+    for (uint p = 0; p < r; p++) {
+        device const float *sp = src + ((uint64_t)base + p) * od;
+        device float *dp = dst + (uint64_t)p * od;
+        for (uint c = tid; c < od; c += tptg) {
+            float sum = 0.0f;
+            for (uint k = 0; k < ck; k++) {
+                float x = (k == ck - 1) ? sp[c]
+                                        : state[(uint64_t)k * dil * od + c];
+                sum += x * cw[(uint64_t)c * ck + k];
+            }
+            dp[c] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0; s + 1 < hist; s++) {
+            for (uint c = tid; c < od; c += tptg)
+                state[(uint64_t)s * od + c] = state[(uint64_t)(s + 1) * od + c];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (hist > 0) {
+            uint tail = (hist - 1) * od;
+            for (uint c = tid; c < od; c += tptg) state[(uint64_t)tail + c] = sp[c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 /* OP_SSM_DELTA: args [n_v, n_k, hd, key_dim, od, base, r, has_nw, eps(f32)];
  * grid = n_v; rows looped inside (state advances sequentially per head).
  * hd must be <= OP_TPTG. */

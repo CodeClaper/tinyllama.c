@@ -66,6 +66,7 @@ static int op_stat_class(GraphOp op) {
         case OP_MUL:            return ST_BIN;
         case OP_SIGMOID_GATE:   return ST_GATE;
         case OP_SSM_CONV:
+        case OP_SSM_CONV_PLE:
         case OP_SSM_DELTA:
         case OP_MAMBA2_CONV:
         case OP_MAMBA2_SCAN:       return ST_SSM;
@@ -502,6 +503,17 @@ GraphNode *graph_ssm_conv(Graph *g, GraphNode *src, TensorInfo *weight, u32 stat
     u32 params[] = { state, kernel };
     return node_add(g, OP_SSM_CONV, (GraphNode *[]){ src, NULL, NULL, NULL },
                     (TensorInfo *[]){ weight, NULL, NULL, NULL }, params, 2);
+}
+
+GraphNode *graph_ssm_conv_ple(Graph *g, GraphNode *src, TensorInfo *weight,
+                                  u32 state, u32 kernel, u32 dilation) {
+    if (!g || !src || !weight || kernel == 0 || dilation == 0)
+        return GRAPH_NODE_NONE;
+    if (state >= g->n_state) return GRAPH_NODE_NONE;
+    u32 params[] = { state, kernel, dilation };
+    return node_add(g, OP_SSM_CONV_PLE,
+                    (GraphNode *[]){ src, NULL, NULL, NULL },
+                    (TensorInfo *[]){ weight, NULL, NULL, NULL }, params, 3);
 }
 
 GraphNode *graph_ssm_delta(Graph *g, const GraphSsmDelta *args) {
@@ -1310,6 +1322,7 @@ static const char *op_name(GraphOp op) {
         case OP_BIAS:           return "bias";
         case OP_ATTN:           return "attn";
         case OP_SSM_CONV:       return "ssm_conv";
+        case OP_SSM_CONV_PLE: return "ssm_conv_ple";
         case OP_SSM_DELTA:      return "ssm_delta";
         case OP_MAMBA2_CONV:    return "mamba2_conv";
         case OP_MAMBA2_SCAN:    return "mamba2_scan";

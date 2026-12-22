@@ -495,6 +495,84 @@ __global__ void k_ssm_conv_state(const float *__restrict__ src,
     }
 }
 
+/* Dilated depthwise causal conv1d: state holds (ck-1)*dil raw rows,
+ * oldest first.  Tap k reads lag (ck-1-k)*dil. */
+__global__ void k_ssm_conv_ple(const float *__restrict__ src,
+                                   float *__restrict__ dst,
+                                   const float *__restrict__ cw,
+                                   float *__restrict__ state,
+                                   u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    const u32 hist = (ck - 1) * dil;
+    for (u32 p = 0; p < r; p++) {
+        const float *sp = src + ((u64)base + p) * od;
+        float *dp       = dst + (u64)p * od;
+        for (u32 c = threadIdx.x; c < od; c += blockDim.x) {
+            float sum = 0.0f;
+            for (u32 k = 0; k < ck; k++) {
+                float x = (k == ck - 1) ? sp[c]
+                                        : state[(u64)k * dil * od + c];
+                sum += x * cw[(u64)c * ck + k];
+            }
+            dp[c] = sum;
+        }
+        __syncthreads();
+        for (u32 s = 0; s + 1 < hist; s++) {
+            for (u32 c = threadIdx.x; c < od; c += blockDim.x)
+                state[(u64)s * od + c] = state[(u64)(s + 1) * od + c];
+            __syncthreads();
+        }
+        if (hist > 0) {
+            u32 tail = (hist - 1) * od;
+            for (u32 c = threadIdx.x; c < od; c += blockDim.x)
+                state[(u64)tail + c] = sp[c];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_ssm_conv_ple_batch(const float *__restrict__ src,
+                                         float *__restrict__ dst,
+                                         const float *__restrict__ cw,
+                                         const float *__restrict__ state,
+                                         u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 total = (u64)r * od;
+    if (idx >= total) return;
+    u32 p = (u32)(idx / od);
+    u32 c = (u32)(idx - (u64)p * od);
+    const u32 hist = (ck - 1) * dil;
+
+    float sum = 0.0f;
+    for (u32 k = 0; k < ck; k++) {
+        i64 ci = (i64)p + (i64)k * dil;
+        float x;
+        if (ci >= (i64)hist) {
+            u32 sp = (u32)(ci - (i64)hist);
+            x = src[((u64)base + sp) * od + c];
+        } else {
+            x = state[(u64)ci * od + c];
+        }
+        sum += x * cw[(u64)c * ck + k];
+    }
+    dst[(u64)p * od + c] = sum;
+}
+
+__global__ void k_ssm_conv_ple_state(const float *__restrict__ src,
+                                         float *__restrict__ state,
+                                         u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= od) return;
+    const u32 hist = (ck - 1) * dil;
+    for (u32 s = 0; s < hist; s++) {
+        if (r + s >= hist) {
+            u32 sp = r + s - hist;
+            state[(u64)s * od + c] = src[((u64)base + sp) * od + c];
+        } else {
+            state[(u64)s * od + c] = state[(u64)(r + s) * od + c];
+        }
+    }
+}
+
 /* ---- OP_SSM_DELTA ----------------------------------------------
  * One block per value head, launched once per batch row (the state
  * advances sequentially).  Each block:
@@ -1222,6 +1300,30 @@ static bool gpu_op_ssm_conv(OpCtx *c) {
     return true;
 }
 
+static bool gpu_op_ssm_conv_ple(OpCtx *c) {
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    float *state = (float *)c->g->state[st];
+    const float *cw = gpu_op_weight_f32(c->node->weights[0]);
+    if (!state || !cw) return false;
+    if (c->r > 1) {
+        u64 total = (u64)c->r * c->od;
+        u32 blocks = (u32)((total + GPU_OP_THREADS - 1) / GPU_OP_THREADS);
+        k_ssm_conv_ple_batch<<<blocks, GPU_OP_THREADS>>>(
+            op_src(c, 0), c->dst, cw, state, c->od, ck, dil, c->r, c->base);
+        CHECK(cudaGetLastError());
+        u32 sblocks = (c->od + GPU_OP_THREADS - 1) / GPU_OP_THREADS;
+        k_ssm_conv_ple_state<<<sblocks, GPU_OP_THREADS>>>(
+            op_src(c, 0), state, c->od, ck, dil, c->r, c->base);
+        CHECK(cudaGetLastError());
+        return true;
+    }
+    k_ssm_conv_ple<<<1, GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, cw, state, c->od, ck, dil, c->r, c->base);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
 static size_t g_ssm_batch_shmem = 0;
 
 static bool gpu_op_ssm_delta(OpCtx *c) {
@@ -1422,6 +1524,7 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_ROPE_NORM:      return gpu_op_rope_norm(c);
         case OP_SIGMOID_GATE:   return gpu_op_sigmoid_gate(c);
         case OP_SSM_CONV:       return gpu_op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return gpu_op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return gpu_op_ssm_delta(c);
         case OP_ATTN:           return gpu_op_attn(c);
         case OP_L2_NORM:        return gpu_host_fallback(c, ink_op_l2_norm);
