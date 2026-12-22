@@ -1609,6 +1609,7 @@ kernel void op_attn(device const float *qd [[buffer(0)]],
                     device const float *cv [[buffer(2)]],
                     device float *dst [[buffer(3)]],
                     device const uint32_t *a [[buffer(4)]],
+                    device const float *mask [[buffer(5)]],
                     uint tid [[thread_position_in_threadgroup]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint tptg [[threads_per_threadgroup]]) {
@@ -1619,6 +1620,7 @@ kernel void op_attn(device const float *qd [[buffer(0)]],
     uint pos = a[7];
     float scale = op_f32(a, 8);
     uint win = a[9];
+    uint mask_sw = a[10];
     uint h = tg % n_head, qi = tg / n_head;
     device const float *qh = qd + (uint64_t)qi * q_dim + (uint64_t)h * hd;
     uint n_keys = pos + qi + 1;
@@ -1627,6 +1629,7 @@ kernel void op_attn(device const float *qd [[buffer(0)]],
     uint n_vis = n_keys - start;
     device const float *Kb = ck + (uint64_t)(h / gqa) * hs + (uint64_t)start * khd;
     device const float *Vb = cv + (uint64_t)(h / gqa) * hs + (uint64_t)start * khd;
+    device const float *mr = mask_sw ? (mask + (uint64_t)qi * mask_sw) : 0;
 
     for (uint d = tid; d < khd; d += tptg) acc[d] = 0.0f;
     if (tid == 0) { msm[0] = op_neg_inf(); lsm[0] = 0.0f; }
@@ -1642,6 +1645,10 @@ kernel void op_attn(device const float *qd [[buffer(0)]],
             float dot = 0.0f;
             for (uint d = 0; d < khd; d++) dot += qh[d] * kt[d];
             s = dot * scale;
+            if (mr) {
+                uint mi = (mask_sw >= n_keys) ? (start + t0 + tid) : (t0 + tid);
+                s += mr[mi];
+            }
         }
         float tmax = tg_max(red, s, tid);
         float new_m = fmax(mval, tmax);
@@ -1680,5 +1687,199 @@ kernel void op_dequant_gather(device const uint8_t *w [[buffer(0)]],
         uint p = (uint)(idx / count);
         uint j = (uint)(idx % count);
         out[idx] = dequant_one(type, w, (uint64_t)ids[p] * base_mul + (uint64_t)j * stride, tables);
+    }
+}
+
+/* ---- Generic atomic primitives --------------------------------- */
+
+/* OP_RMS_NORM_GROUPS: args [ng, gs, od, base, eps(f32), has_w];
+ * grid = r * ng. */
+kernel void op_rms_norm_groups(device const float *src [[buffer(0)]],
+                               device float *dst [[buffer(1)]],
+                               device const float *w [[buffer(2)]],
+                               device const uint32_t *a [[buffer(3)]],
+                               uint tid [[thread_position_in_threadgroup]],
+                               uint tg [[threadgroup_position_in_grid]],
+                               uint tptg [[threads_per_threadgroup]]) {
+    threadgroup float sh[OP_TPTG];
+    uint ng = a[0], gs = a[1], od = a[2], base = a[3];
+    float eps = op_f32(a, 4);
+    uint has_w = a[5];
+    uint g = tg % ng, p = tg / ng;
+    device const float *sp = src + ((uint64_t)base + p) * od + (uint64_t)g * gs;
+    device float *dp = dst + (uint64_t)p * od + (uint64_t)g * gs;
+    float ss = 0.0f;
+    for (uint i = tid; i < gs; i += tptg) ss += sp[i] * sp[i];
+    ss = tg_sum(sh, ss, tid);
+    float scale = 1.0f / sqrt(ss / (float)gs + eps);
+    for (uint i = tid; i < gs; i += tptg)
+        dp[i] = sp[i] * scale * (has_w ? w[(uint64_t)g * gs + i] : 1.0f);
+}
+
+/* OP_GROUP_REDUCE: args [ng, gs, mode, axis, od, base, total(2)]; grid covers total. */
+kernel void op_group_reduce(device const float *src [[buffer(0)]],
+                            device float *dst [[buffer(1)]],
+                            device const uint32_t *a [[buffer(2)]],
+                            uint gid [[thread_position_in_grid]],
+                            uint tptg [[threads_per_threadgroup]],
+                            uint ntg [[threadgroups_per_grid]]) {
+    uint ng = a[0], gs = a[1], mode = a[2], axis = a[3], od = a[4], base = a[5];
+    uint64_t total = op_u64(a, 6);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), j = (uint)(idx % od);
+        device const float *sp = src + ((uint64_t)base + p) * (uint64_t)ng * gs;
+        float sum = 0.0f;
+        if (axis == 0) {
+            for (uint i = 0; i < gs; i++) sum += sp[(uint64_t)j * gs + i];
+            dst[idx] = mode ? sum / (float)gs : sum;
+        } else {
+            for (uint g = 0; g < ng; g++) sum += sp[(uint64_t)g * gs + j];
+            dst[idx] = mode ? sum / (float)ng : sum;
+        }
+    }
+}
+
+/* OP_SIGMOID: args [od, base, total(2)]; grid covers total. */
+kernel void op_sigmoid(device const float *src [[buffer(0)]],
+                       device float *dst [[buffer(1)]],
+                       device const uint32_t *a [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]],
+                       uint tptg [[threads_per_threadgroup]],
+                       uint ntg [[threadgroups_per_grid]]) {
+    uint od = a[0], base = a[1];
+    uint64_t total = op_u64(a, 2);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), j = (uint)(idx % od);
+        float v = src[((uint64_t)base + p) * od + j];
+        dst[idx] = 1.0f / (1.0f + exp(-v));
+    }
+}
+
+/* OP_SIGNED_SQRT: args [od, base, total(2)]; grid covers total. */
+kernel void op_signed_sqrt(device const float *src [[buffer(0)]],
+                           device float *dst [[buffer(1)]],
+                           device const uint32_t *a [[buffer(2)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint tptg [[threads_per_threadgroup]],
+                           uint ntg [[threadgroups_per_grid]]) {
+    uint od = a[0], base = a[1];
+    uint64_t total = op_u64(a, 2);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), j = (uint)(idx % od);
+        float v = src[((uint64_t)base + p) * od + j];
+        dst[idx] = (v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f)) *
+                   sqrt(v < 0.0f ? -v : v);
+    }
+}
+
+/* OP_BROADCAST_MUL: args [ng, nv, od, base, total(2)]; grid covers total. */
+kernel void op_broadcast_mul(device const float *gates [[buffer(0)]],
+                             device const float *values [[buffer(1)]],
+                             device float *dst [[buffer(2)]],
+                             device const uint32_t *a [[buffer(3)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint tptg [[threads_per_threadgroup]],
+                             uint ntg [[threadgroups_per_grid]]) {
+    uint ng = a[0], nv = a[1], od = a[2], base = a[3];
+    uint64_t total = op_u64(a, 4);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), rem = (uint)(idx % od);
+        uint g = rem / nv, d = rem % nv;
+        dst[idx] = gates[((uint64_t)base + p) * ng + g] *
+                   values[((uint64_t)base + p) * nv + d];
+    }
+}
+
+/* OP_BMM: args [m, k, n, ta, tb, od, base, total(2)]; grid covers total. */
+kernel void op_bmm(device const float *A [[buffer(0)]],
+                   device const float *B [[buffer(1)]],
+                   device float *dst [[buffer(2)]],
+                   device const uint32_t *a [[buffer(3)]],
+                   uint gid [[thread_position_in_grid]],
+                   uint tptg [[threads_per_threadgroup]],
+                   uint ntg [[threadgroups_per_grid]]) {
+    uint m = a[0], k = a[1], n = a[2], ta = a[3], tb = a[4];
+    uint od = a[5], base = a[6];
+    uint64_t total = op_u64(a, 7);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), rem = (uint)(idx % od);
+        uint i = rem / n, j = rem % n;
+        device const float *ap = A + ((uint64_t)base + p) * (uint64_t)m * k;
+        device const float *bp = B + ((uint64_t)base + p) * (uint64_t)k * n;
+        float sum = 0.0f;
+        for (uint t = 0; t < k; t++) {
+            float av = ta ? ap[(uint64_t)t * m + i] : ap[(uint64_t)i * k + t];
+            float bv = tb ? bp[(uint64_t)j * k + t] : bp[(uint64_t)t * n + j];
+            sum += av * bv;
+        }
+        dst[idx] = sum;
+    }
+}
+
+/* OP_WEIGHTED_SUM: args [ns, od, w_stride, base, total(2)]; grid covers total. */
+kernel void op_weighted_sum(device const float *slots [[buffer(0)]],
+                            device const float *weights [[buffer(1)]],
+                            device float *dst [[buffer(2)]],
+                            device const uint32_t *a [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]],
+                            uint tptg [[threads_per_threadgroup]],
+                            uint ntg [[threadgroups_per_grid]]) {
+    uint ns = a[0], od = a[1], w_stride = a[2], base = a[3];
+    uint64_t total = op_u64(a, 4);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / od), d = (uint)(idx % od);
+        device const float *sp = slots + ((uint64_t)base + p) * ns * od;
+        device const float *wp = weights + ((uint64_t)base + p) * w_stride;
+        float sum = 0.0f;
+        for (uint s = 0; s < ns; s++) sum += sp[(uint64_t)s * od + d] * wp[s];
+        dst[idx] = sum;
+    }
+}
+
+/* OP_NARROW: args [sw, off, len, base, total(2)]; grid covers total. */
+kernel void op_narrow(device const float *src [[buffer(0)]],
+                      device float *dst [[buffer(1)]],
+                      device const uint32_t *a [[buffer(2)]],
+                      uint gid [[thread_position_in_grid]],
+                      uint tptg [[threads_per_threadgroup]],
+                      uint ntg [[threadgroups_per_grid]]) {
+    uint sw = a[0], off = a[1], len = a[2], base = a[3];
+    uint64_t total = op_u64(a, 4);
+    uint64_t gstride = (uint64_t)ntg * tptg;
+    for (uint64_t idx = gid; idx < total; idx += gstride) {
+        uint p = (uint)(idx / len), j = (uint)(idx % len);
+        dst[idx] = src[((uint64_t)base + p) * sw + off + j];
+    }
+}
+
+/* OP_TOPK: args [sw, k, base, r]; one thread per row, packed output. */
+kernel void op_topk(device const float *src [[buffer(0)]],
+                    device float *dst [[buffer(1)]],
+                    device const uint32_t *a [[buffer(2)]],
+                    uint gid [[thread_position_in_grid]]) {
+    uint sw = a[0], k = a[1], base = a[2], r = a[3];
+    if (gid >= r) return;
+    uint p = gid;
+    device const float *sp = src + ((uint64_t)base + p) * sw;
+    device float *dp = dst + (uint64_t)p * (2 * k);
+    device uint *ids = (device uint *)(dp + k);
+    for (uint j = 0; j < k; j++) { dp[j] = op_neg_inf(); ids[j] = 0; }
+    for (uint i = 0; i < sw; i++) {
+        float v = sp[i];
+        if (v <= dp[k - 1]) continue;
+        uint pos = k - 1;
+        while (pos > 0 && v > dp[pos - 1]) {
+            dp[pos] = dp[pos - 1];
+            ids[pos] = ids[pos - 1];
+            pos--;
+        }
+        dp[pos] = v;
+        ids[pos] = i;
     }
 }
