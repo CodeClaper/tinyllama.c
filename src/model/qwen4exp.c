@@ -1,3 +1,5 @@
+#include <math.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include "model.h"
@@ -570,8 +572,501 @@ static int qwen4exp_decode(const u8 *raw, int raw_len, char *out, int max_len) {
     return 0;
 }
 
+typedef struct {
+    GraphNode *cur;      /* mixed single stream [n_embd] */
+    GraphNode *inject;   /* per-stream write-back weights [hc_count] */
+} Q4HcMix;
 
+/* True when `t` must be read transposed for out = t @ x. */
+static bool q4_mm_trans(TensorInfo *t, u64 out, u64 in) {
+    if (!t || t->ndim < 2) return false;
+    u64 d0 = (u64)t->dim[0], d1 = (u64)t->dim[1];
+    if (d0 == out && d1 == in) return false;   /* stored [out, in] */
+    if (d0 == in  && d1 == out) return true;   /* stored [in, out] */
+    return d0 == in;
+}
+
+static GraphNode *q4_mm(Graph *g, GraphNode *x, TensorInfo *t,
+                        u64 out, u64 in) {
+    if (!g || !x || !t) return GRAPH_NODE_NONE;
+    return graph_mul_mat(g, x, t, q4_mm_trans(t, out, in));
+}
+
+static bool q4_ple_layer_index(const Qwen4ExpWorkspace *ws, u32 layer,
+                               u32 *out_idx) {
+    for (u32 i = 0; i < ws->n_ple_layers; i++) {
+        if (ws->ple_layers[i] == layer) {
+            if (out_idx) *out_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Hyper-connection mixer.  `merged` is true for the per-layer
+ * hc_*_down_inject tensor ([low_rank | hc_count] output rows); false
+ * for the final output_hc_down tensor ([low_rank] output rows). */
+static Q4HcMix q4_hc_mix(Graph *g, const ArchConfig *c,
+                         Qwen4ExpWorkspace *ws, GraphNode *x,
+                         TensorInfo *w_norm, TensorInfo *w_down,
+                         TensorInfo *w_up, bool merged) {
+    Q4HcMix r = { GRAPH_NODE_NONE, GRAPH_NODE_NONE };
+    u32 hc = ws->hc_count, ne = c->n_embd, lr = ws->hc_low_rank;
+
+    if (!g || !x || !w_norm || !w_down || !w_up) return r;
+
+    /* Grouped RMSNorm, one group of n_embd per residual stream. */
+    GraphNode *xn = graph_rms_norm_groups(g, x, w_norm, hc, ne);
+    if (xn == GRAPH_NODE_NONE) return r;
+
+    GraphNode *lo = GRAPH_NODE_NONE;
+    if (merged) {
+        /* One matmul gives [hc_low_rank rows | hc_count inject rows]. */
+        GraphNode *li = q4_mm(g, xn, w_down, lr + hc, ws->hc_dim);
+        if (li == GRAPH_NODE_NONE) return r;
+        li = graph_scale(g, li, 1.0f / (float)hc);
+        if (li == GRAPH_NODE_NONE) return r;
+
+        lo = graph_narrow(g, li, 0, lr);
+        r.inject = graph_narrow(g, li, lr, hc);
+        if (lo == GRAPH_NODE_NONE || r.inject == GRAPH_NODE_NONE) {
+            r.cur = r.inject = GRAPH_NODE_NONE;
+            return r;
+        }
+    } else {
+        lo = q4_mm(g, xn, w_down, lr, ws->hc_dim);
+        if (lo == GRAPH_NODE_NONE) return r;
+        lo = graph_scale(g, lo, 1.0f / (float)hc);
+        if (lo == GRAPH_NODE_NONE) return r;
+    }
+
+    lo = graph_silu(g, lo);
+    if (lo == GRAPH_NODE_NONE) return r;
+
+    GraphNode *gate = q4_mm(g, lo, w_up, ws->hc_dim, lr);
+    if (gate == GRAPH_NODE_NONE) return r;
+    gate = graph_sigmoid(g, gate);
+    if (gate == GRAPH_NODE_NONE) return r;
+
+    GraphNode *prod = graph_binary(g, OP_MUL, xn, gate);
+    if (prod == GRAPH_NODE_NONE) return r;
+
+    /* Mean across the hc streams: axis=1 reduces groups, output n_embd. */
+    r.cur = graph_group_reduce(g, prod, hc, ne, /*mode mean*/1, /*axis*/1);
+    return r;
+}
+
+/* res_hc += block_out (broadcast to every stream) * 2*sigmoid(inject). */
+static GraphNode *q4_hc_combine(Graph *g, const ArchConfig *c,
+                                Qwen4ExpWorkspace *ws, GraphNode *res_hc,
+                                GraphNode *block_out, GraphNode *inject) {
+    if (!g || !res_hc || !block_out || !inject) return GRAPH_NODE_NONE;
+
+    GraphNode *w = graph_sigmoid(g, inject);
+    if (w == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    w = graph_scale(g, w, 2.0f);
+    if (w == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *delta = graph_broadcast_mul(g, w, block_out,
+                                            ws->hc_count, c->n_embd);
+    if (delta == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    return graph_binary(g, OP_ADD, res_hc, delta);
+}
+
+/* ---- Gated DeltaNet / recurrent layer --------------------------- */
+static GraphNode *q4_ssm_attention(Session *s, Graph *g,
+                                   Qwen4ExpWorkspace *ws, u32 l,
+                                   GraphNode *x) {
+    const ArchConfig *c = &s->cfg;
+    LayerWeights *lw = &s->en->weights->layers[l];
+
+    TensorInfo *t_qkvz = lw->tensors[TENSOR_ATTN_QKV_GATE];
+    TensorInfo *t_ba   = lw->tensors[TENSOR_SSM_BETA_ALPHA];
+    TensorInfo *t_conv = lw->tensors[TENSOR_SSM_CONV1D];
+    TensorInfo *t_a    = lw->tensors[TENSOR_SSM_A];
+    TensorInfo *t_dt   = lw->tensors[TENSOR_SSM_DT_BIAS];
+    TensorInfo *t_norm = lw->tensors[TENSOR_SSM_NORM];
+    TensorInfo *t_out  = lw->tensors[TENSOR_SSM_OUT];
+
+    if (!t_qkvz || !t_ba || !t_conv || !t_a || !t_dt || !t_norm || !t_out ||
+        !ws->conv_state[l] || !ws->ssm_state[l]) {
+        slog(WARN, "qwen4exp: layer %u missing SSM tensors or state", l);
+        return GRAPH_NODE_NONE;
+    }
+    if (ws->ssm_head_k != ws->ssm_head_v ||
+        ws->ssm_gate_dim != ws->ssm_val_dim) {
+        slog(WARN, "qwen4exp: layer %u unsupported SSM head/gate geometry", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    BackendType sb = graph_layer_backend(s, l);
+    u32 conv_st = graph_state(g, ws->conv_state[l],
+            (size_t)(ws->conv_kernel - 1) * ws->ssm_fused * sizeof(float), sb);
+    u32 ssm_st  = graph_state(g, ws->ssm_state[l],
+            (size_t)ws->ssm_n_v * ws->ssm_head_v * ws->ssm_head_v * sizeof(float), sb);
+    if (conv_st == GRAPH_STATE_NONE || ssm_st == GRAPH_STATE_NONE)
+        return GRAPH_NODE_NONE;
+
+    /* [qkv | z] fused projection. */
+    GraphNode *qkvz = q4_mm(g, x, t_qkvz, ws->ssm_proj_dim, c->n_embd);
+    if (qkvz == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *qkv = graph_narrow(g, qkvz, 0, ws->ssm_fused);
+    GraphNode *z   = graph_narrow(g, qkvz, ws->ssm_fused, ws->ssm_gate_dim);
+    if (qkv == GRAPH_NODE_NONE || z == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    qkv = graph_ssm_conv(g, qkv, t_conv, conv_st, ws->conv_kernel);
+    if (qkv == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    qkv = graph_silu(g, qkv);
+    if (qkv == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* [beta | alpha] fused projection.  graph_ssm_delta applies
+     * sigmoid(beta) and softplus/ssm_a internally, so pass them raw. */
+    GraphNode *ba = q4_mm(g, x, t_ba, 2 * ws->ssm_n_v, c->n_embd);
+    if (ba == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *beta  = graph_narrow(g, ba, 0, ws->ssm_n_v);
+    GraphNode *alpha = graph_narrow(g, ba, ws->ssm_n_v, ws->ssm_n_v);
+    if (beta == GRAPH_NODE_NONE || alpha == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    GraphSsmDelta dlt = {
+        .fused     = qkv,
+        .alpha     = alpha,
+        .beta      = beta,
+        .ssm_a     = t_a,
+        .dt_bias   = t_dt,
+        .norm      = t_norm,          /* per-value-head RMS norm */
+        .state     = ssm_st,
+        .n_v_heads = ws->ssm_n_v,
+        .n_k_heads = ws->ssm_n_k,
+        .head_dim  = ws->ssm_head_v,
+    };
+    GraphNode *d = graph_ssm_delta(g, &dlt);
+    if (d == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* Qwen4-Exp uses a sigmoid output gate, after the gated norm. */
+    z = graph_sigmoid(g, z);
+    if (z == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    d = graph_binary(g, OP_MUL, d, z);
+    if (d == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    return q4_mm(g, d, t_out, c->n_embd, ws->ssm_val_dim);
+}
+
+/* ---- Dense full-attention layer --------------------------------- */
+static GraphNode *q4_dense_attention(Session *s, Graph *g,
+                                     Qwen4ExpWorkspace *ws, u32 l,
+                                     GraphNode *x) {
+    const ArchConfig *c = &s->cfg;
+    LayerWeights *lw = &s->en->weights->layers[l];
+
+    TensorInfo *t_q   = lw->tensors[TENSOR_ATTN_Q];
+    TensorInfo *t_k   = lw->tensors[TENSOR_ATTN_K];
+    TensorInfo *t_v   = lw->tensors[TENSOR_ATTN_V];
+    TensorInfo *t_o   = lw->tensors[TENSOR_ATTN_OUT];
+    TensorInfo *t_qn  = lw->tensors[TENSOR_ATTN_Q_NORM];
+    TensorInfo *t_kn  = lw->tensors[TENSOR_ATTN_K_NORM];
+
+    if (!t_q || !t_k || !t_v || !t_o || !t_qn || !t_kn) {
+        slog(WARN, "qwen4exp: layer %u missing attention tensors", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    u32 hd  = c->head_dim;
+    u32 khd = c->kv_head_dim ? c->kv_head_dim : c->head_dim;
+    u32 ne  = c->n_embd;
+    u32 q_dim  = c->n_head * hd;
+    u32 kv_dim = c->n_kv_head * khd;
+
+    /* ---- TODO: QSA indexer --------------------------------------
+     * For ws->compress_ratio[l] > 0, build the indexer q/k cache, pool
+     * the past keys by that ratio, top-k the blocks, expand them plus
+     * the tail into an additive sparse mask, and pass that mask to
+     * graph_attn_mask() below.  Until that op exists this falls back
+     * to dense causal attention (numerically NOT equivalent). */
+    if (ws->compress_ratio[l] > 0 &&
+        lw->tensors[TENSOR_INDEXER_Q_PROJ] != NULL) {
+        slog(WARN, "qwen4exp: QSA layer %u not implemented; using dense attention", l);
+    }
+
+    /* Q projection emits [Q | gate] interleaved per head. */
+    GraphNode *fq = q4_mm(g, x, t_q, 2 * q_dim, ne);
+    if (fq == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *q = graph_rms_norm_heads(g, fq, t_qn,
+                                        c->n_head, hd, 2 * hd, hd);
+    if (q == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *k = q4_mm(g, x, t_k, kv_dim, ne);
+    if (k == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    k = graph_rms_norm_heads(g, k, t_kn,
+                             c->n_kv_head, khd, khd, khd);
+    if (k == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *v = q4_mm(g, x, t_v, kv_dim, ne);
+    if (v == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    q = graph_rope(g, q, ws->rope_theta, c->n_head, hd, c->rope_dim);
+    k = graph_rope(g, k, ws->rope_theta, c->n_kv_head, khd, c->rope_dim);
+    if (q == GRAPH_NODE_NONE || k == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    GraphNode *attn = graph_attn(g, q, k, v, l, 0);
+    if (attn == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* Multiply attention output by sigmoid(gate half of fused Q). */
+    attn = graph_sigmoid_gate(g, attn, fq, c->n_head, hd);
+    if (attn == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    return q4_mm(g, attn, t_o, ne, q_dim);
+}
+
+/* ---- Dense SwiGLU FFN ------------------------------------------- */
+static GraphNode *q4_dense_ffn(Session *s, Graph *g,
+                               Qwen4ExpWorkspace *ws, u32 l,
+                               GraphNode *x) {
+    LayerWeights *lw = &s->en->weights->layers[l];
+    TensorInfo *t_g = lw->tensors[TENSOR_FFN_GATE];
+    TensorInfo *t_u = lw->tensors[TENSOR_FFN_UP];
+    TensorInfo *t_d = lw->tensors[TENSOR_FFN_DOWN];
+    if (!t_g || !t_u || !t_d) return GRAPH_NODE_NONE;
+
+    u32 ne = s->cfg.n_embd;
+    u32 ff = ws->ffn_hidden;
+
+    GraphNode *gate = q4_mm(g, x, t_g, ff, ne);
+    GraphNode *up   = q4_mm(g, x, t_u, ff, ne);
+    if (gate == GRAPH_NODE_NONE || up == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    gate = graph_silu(g, gate);
+    if (gate == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *h = graph_binary(g, OP_MUL, gate, up);
+    if (h == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    return q4_mm(g, h, t_d, ne, ff);
+}
+
+/* ---- Dense FFN or routed MoE + shared expert -------------------- */
+static GraphNode *q4_ffn(Session *s, Graph *g, Qwen4ExpWorkspace *ws,
+                         u32 l, GraphNode *x) {
+    LayerWeights *lw = &s->en->weights->layers[l];
+    if (!lw->tensors[TENSOR_FFN_GATE_INP])
+        return q4_dense_ffn(s, g, ws, l, x);
+
+    /* TODO: routed MoE.
+     *   logits = x @ ffn_gate_inp            -> [n_expert]
+     *   probs  = graph_softmax(logits)       -> [n_expert]
+     *   top    = graph_topk(probs, n_expert_used)
+     *   for each selected expert:
+     *       gate = silu(x @ ffn_gate_exps[e])
+     *       up   = x @ ffn_up_exps[e]
+     *       out += weight[e] * ((gate * up) @ ffn_down_exps[e])
+     * Needs a dedicated OP_MOE_SWIGLU (or extended OP_MOE): the existing
+     * graph_moe/OP_MOE is Inkling-2 SiTU + fused gate_up and cannot
+     * consume separate gate/up/down expert tensors with SwiGLU.
+     *
+     * Shared expert can already be composed with current ops:
+     *   sg  = silu(x @ ffn_gate_shexp)
+     *   su  = x @ ffn_up_shexp
+     *   sh  = (sg * su) @ ffn_down_shexp
+     *   sh *= sigmoid(x @ ffn_gate_inp_shexp)   // broadcast_mul(1, n_embd)
+     *   result = routed + sh
+     */
+    slog(WARN, "qwen4exp: routed MoE layer %u not implemented yet", l);
+    return GRAPH_NODE_NONE;
+}
+
+/* ---- PLE globals / stubs ---------------------------------------- */
+/* TODO: replace this with the host-computed n-gram row-id leaf:
+ * ple_rows[t][h] = hash(ctx[t], ctx[t-1], ...) % vocab[h] + offset[h].
+ * graph_execute() currently only seeds token ids into OP_INPUT, so this
+ * needs either a new OP_PLE_HASH or an extra host-seeded graph leaf. */
+static GraphNode *q4_ple_ids_input(Graph *g, u32 n_tokens) {
+    (void)g; (void)n_tokens;
+    return GRAPH_NODE_NONE;
+}
+
+/* TODO: implement dilated depthwise causal conv for PLE:
+ *   out[c,t] = sum_k w[k,c] * x[c, t - (k-1)*dilation], then SiLU.
+ * graph_short_conv() is Inkling-2 specific and non-dilated.
+ * State: ws->ple_conv_state[ple_idx], length
+ *   (ws->ple_conv_kernel - 1) * ws->ple_dilation * ws->hc_dim floats. */
+static GraphNode *q4_ple_conv(Graph *g, Session *s, Qwen4ExpWorkspace *ws,
+                              u32 l, u32 ple_idx, GraphNode *x) {
+    (void)g; (void)s; (void)ws; (void)l; (void)ple_idx; (void)x;
+    slog(WARN, "qwen4exp: dilated PLE conv op not implemented");
+    return GRAPH_NODE_NONE;
+}
+
+static GraphNode *q4_ple(Session *s, Graph *g, Qwen4ExpWorkspace *ws,
+                         u32 l, u32 ple_idx, GraphNode *res_hc,
+                         GraphNode *ple_ids) {
+    const ArchConfig *c = &s->cfg;
+    LayerWeights *lw = &s->en->weights->layers[l];
+    TensorInfo *tab = s->en->weights->tensors[TENSOR_PER_LAYER_TOKEN_EMBD];
+    TensorInfo *t_k = lw->tensors[TENSOR_PLE_KEY];
+    TensorInfo *t_v = lw->tensors[TENSOR_PLE_VALUE];
+    TensorInfo *t_nk = lw->tensors[TENSOR_PLE_NORM_KEY];
+    TensorInfo *t_nq = lw->tensors[TENSOR_PLE_NORM_QUERY];
+    TensorInfo *t_nc = lw->tensors[TENSOR_PLE_NORM_CONV];
+    if (!tab || !t_k || !t_v || !t_nk || !t_nq || !t_nc ||
+        !ple_ids || ws->ple_n_heads == 0 || ws->ple_head_dim == 0) {
+        slog(WARN, "qwen4exp: layer %u PLE metadata/inputs incomplete", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    u32 ne = c->n_embd, hc = ws->hc_count;
+
+    /* Gather ple_n_heads rows of width ple_head_dim per token. */
+    GraphNode *e = graph_gather_rows(g, ple_ids, tab,
+                                     ws->ple_n_heads, ws->ple_head_dim);
+    if (e == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *key = q4_mm(g, e, t_k, ws->hc_dim, ws->ple_embd);
+    GraphNode *val = q4_mm(g, e, t_v, ne, ws->ple_embd);
+    if (key == GRAPH_NODE_NONE || val == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    key = graph_rms_norm_groups(g, key, t_nk, hc, ne);
+    GraphNode *qry = graph_rms_norm_groups(g, res_hc, t_nq, hc, ne);
+    if (key == GRAPH_NODE_NONE || qry == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    /* Per-stream dot product, /sqrt(n_embd), signed sqrt, sigmoid. */
+    GraphNode *dot = graph_binary(g, OP_MUL, key, qry);
+    if (dot == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    dot = graph_group_reduce(g, dot, hc, ne, /*sum*/0, /*axis*/0);
+    if (dot == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    dot = graph_scale(g, dot, 1.0f / sqrtf((float)ne));
+    if (dot == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    dot = graph_signed_sqrt(g, dot);
+    if (dot == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    GraphNode *gate = graph_sigmoid(g, dot);
+    if (gate == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* Broadcast value across streams under the per-stream gate. */
+    GraphNode *gated = graph_broadcast_mul(g, gate, val, hc, ne);
+    if (gated == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *normed = graph_rms_norm_groups(g, gated, t_nc, hc, ne);
+    if (normed == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *conv = q4_ple_conv(g, s, ws, l, ple_idx, normed);
+    if (conv == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* PLE returns hidden + gated_value + silu(conv(normed)). */
+    GraphNode *out = graph_binary(g, OP_ADD, res_hc, gated);
+    if (out == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    return graph_binary(g, OP_ADD, out, conv);
+}
+
+/* ---- Main graph builder ----------------------------------------- */
 static Graph *qwen4exp_graph_build(Session *s, u32 n_tokens) {
+    if (!s || !s->en || !s->en->weights || !s->arch_data ||
+        n_tokens == 0 || n_tokens > s->ctx_size)
+        return NULL;
+
+    Qwen4ExpWorkspace *ws = (Qwen4ExpWorkspace *)s->arch_data;
+    const ArchConfig *c = &s->cfg;
+    Weights *w = s->en->weights;
+
+    TensorInfo *te = w->tensors[TENSOR_TOKEN_EMBD];
+    if (!te || te->ndim < 2) {
+        slog(WARN, "qwen4exp: missing token embedding");
+        return NULL;
+    }
+
+    Graph *g = graph_new();
+    if (!g) return NULL;
+
+    GraphNode *in = graph_input(g, n_tokens);
+    if (in == GRAPH_NODE_NONE) goto fail;
+
+    GraphNode *emb = graph_embed(g, in, te, n_tokens);
+    if (emb == GRAPH_NODE_NONE) goto fail;
+
+    /* Wide residual starts as hc_count identical copies of the embedding. */
+    graph_set_layer(g, 0);
+    GraphNode *res_hc = emb;
+    u32 wcur = c->n_embd;
+    while (wcur < ws->hc_dim) {
+        res_hc = graph_concat(g, res_hc, emb, wcur, c->n_embd);
+        if (res_hc == GRAPH_NODE_NONE) goto fail;
+        wcur += c->n_embd;
+    }
+
+    GraphNode *ple_ids = GRAPH_NODE_NONE;
+    if (ws->n_ple_layers > 0) {
+        ple_ids = q4_ple_ids_input(g, n_tokens);
+        if (ple_ids == GRAPH_NODE_NONE)
+            slog(WARN, "qwen4exp: PLE layers present but n-gram id leaf is not wired");
+    }
+
+    for (u32 l = 0; l < ws->n_trunk_layer; l++) {
+        graph_set_layer(g, l);
+        LayerWeights *lw = &w->layers[l];
+        u32 ple_idx = 0;
+
+        if (q4_ple_layer_index(ws, l, &ple_idx) &&
+            ple_ids != GRAPH_NODE_NONE) {
+            res_hc = q4_ple(s, g, ws, l, ple_idx, res_hc, ple_ids);
+            if (res_hc == GRAPH_NODE_NONE) goto fail;
+        }
+
+        /* ---- Attention HC mixer ---- */
+        Q4HcMix am = q4_hc_mix(g, c, ws, res_hc,
+                lw->tensors[TENSOR_HC_ATTN_NORM],
+                lw->tensors[TENSOR_HC_ATTN_DOWN_INJECT],
+                lw->tensors[TENSOR_HC_ATTN_UP], true);
+        if (am.cur == GRAPH_NODE_NONE || am.inject == GRAPH_NODE_NONE) goto fail;
+
+        GraphNode *y = ws->is_recurrent[l]
+                     ? q4_ssm_attention(s, g, ws, l, am.cur)
+                     : q4_dense_attention(s, g, ws, l, am.cur);
+        if (y == GRAPH_NODE_NONE) goto fail;
+
+        res_hc = q4_hc_combine(g, c, ws, res_hc, y, am.inject);
+        if (res_hc == GRAPH_NODE_NONE) goto fail;
+
+        /* ---- FFN/MoE HC mixer ---- */
+        Q4HcMix fm = q4_hc_mix(g, c, ws, res_hc,
+                lw->tensors[TENSOR_HC_FFN_NORM],
+                lw->tensors[TENSOR_HC_FFN_DOWN_INJECT],
+                lw->tensors[TENSOR_HC_FFN_UP], true);
+        if (fm.cur == GRAPH_NODE_NONE || fm.inject == GRAPH_NODE_NONE) goto fail;
+
+        GraphNode *z = q4_ffn(s, g, ws, l, fm.cur);
+        if (z == GRAPH_NODE_NONE) goto fail;
+
+        res_hc = q4_hc_combine(g, c, ws, res_hc, z, fm.inject);
+        if (res_hc == GRAPH_NODE_NONE) goto fail;
+
+        res_hc = graph_layer_boundary(g, res_hc, s, l);
+        if (res_hc == GRAPH_NODE_NONE) goto fail;
+    }
+
+    /* Final HC head mixer; there is no separate output_norm tensor. */
+    graph_set_layer(g, c->n_layer);
+    Q4HcMix hm = q4_hc_mix(g, c, ws, res_hc,
+            w->tensors[TENSOR_OUTPUT_HC_FN],
+            w->tensors[TENSOR_OUTPUT_HC_BASE],
+            w->tensors[TENSOR_OUTPUT_HC_SCALE], false);
+    if (hm.cur == GRAPH_NODE_NONE) goto fail;
+
+    TensorInfo *t_out = w->tensors[TENSOR_OUTPUT];
+    if (!t_out) t_out = te;              /* tied LM head */
+
+    if (q4_mm(g, hm.cur, t_out, c->n_vocab, c->n_embd) == GRAPH_NODE_NONE)
+        goto fail;
+
+    return g;
+
+fail:
+    graph_free(g);
     return NULL;
 }
 
