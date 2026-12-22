@@ -515,6 +515,7 @@ typedef enum {
     OP_EMBED,           /* out = token_embd[token]                        */
     OP_BIAS,            /* out = x + bias      (per-row over weight)      */
     OP_ATTN,            /* out = attn(q, k, v) (causal multi-head, GQA)   */
+    OP_QSA_ATTN,        /* sparse QSA attention via cached indexer blocks */
     OP_SSM_CONV,        /* depthwise causal conv1d (Gated DeltaNet)       */
     OP_SSM_CONV_PLE,/* depthwise causal conv1d with dilation (PLE)    */
     OP_SSM_DELTA,       /* gated delta recurrence (Gated DeltaNet)       */

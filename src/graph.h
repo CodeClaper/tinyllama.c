@@ -133,6 +133,14 @@ GraphNode *graph_mamba2_scan(Graph *g, GraphNode *conv, GraphNode *proj,
                              u32 state, u32 n_head, u32 head_dim,
                              u32 d_state, u32 n_group, u32 d_inner);
 GraphNode *graph_attn(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v, u32 layer, u32 window);
+GraphNode *graph_qsa_attn(Graph *g,
+                          GraphNode *q, GraphNode *k, GraphNode *v,
+                          GraphNode *idx_q, GraphNode *idx_k_raw,
+                          TensorInfo *idx_k_norm,
+                          u32 layer, u32 ratio, u32 top_k,
+                          u32 idx_n_head, u32 idx_dim,
+                          u32 k_cache_state, u32 pool_cache_state,
+                          float rope_theta, u32 rope_dim);
 u32 graph_state(Graph *g, void *ptr, size_t bytes, BackendType backend);
 
 /* Generic checkpointing of every buffer registered with graph_state(). */

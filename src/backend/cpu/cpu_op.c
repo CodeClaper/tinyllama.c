@@ -53,6 +53,7 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
             return n->params[2] + 2 * n->params[3] * n->params[4];
         case OP_MAMBA2_SCAN:      return n->params[5];
         case OP_ATTN:
+        case OP_QSA_ATTN:
         case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
         case OP_MOE:
         case OP_MOE_SWIGLU:
@@ -1372,6 +1373,247 @@ static bool op_mamba2_scan(OpCtx *c) {
     return true;
 }
 
+static void qsa_heap_sift_down(float *val, u32 *idx, u32 n, u32 i) {
+    for (;;) {
+        u32 l = 2 * i + 1;
+        if (l >= n) break;
+        u32 r = l + 1;
+        u32 m = l;
+        if (r < n && val[r] < val[l]) m = r;
+        if (val[i] <= val[m]) break;
+        float tv = val[i]; val[i] = val[m]; val[m] = tv;
+        u32 ti = idx[i]; idx[i] = idx[m]; idx[m] = ti;
+        i = m;
+    }
+}
+
+static void qsa_heap_add(float *val, u32 *idx, u32 *n, u32 cap,
+                         float v, u32 id) {
+    if (cap == 0) return;
+    if (*n < cap) {
+        u32 i = (*n)++;
+        val[i] = v;
+        idx[i] = id;
+        while (i > 0) {
+            u32 p = (i - 1) / 2;
+            if (val[p] <= val[i]) break;
+            float tv = val[p]; val[p] = val[i]; val[i] = tv;
+            u32 ti = idx[p]; idx[p] = idx[i]; idx[i] = ti;
+            i = p;
+        }
+    } else if (v > val[0]) {
+        val[0] = v;
+        idx[0] = id;
+        qsa_heap_sift_down(val, idx, *n, 0);
+    }
+}
+
+/* Normalize one indexer key vector and apply partial RoPE in place. */
+static void qsa_norm_rope(float *v, const float *norm_w, u32 dim,
+                          u32 rope_dim, u32 pos, float theta) {
+    float ss = 0.0f;
+    for (u32 i = 0; i < dim; i++) ss += v[i] * v[i];
+    float sc = 1.0f / sqrtf(ss / (float)dim + DEFAULT_EPS);
+    for (u32 i = 0; i < dim; i++) v[i] *= sc * norm_w[i];
+    rope_partial(v, 1, dim, rope_dim, pos, theta);
+}
+
+static bool op_qsa_attn(OpCtx *c) {
+    /* Sparse QSA attention: write K/V into the standard cache, maintain
+     * the indexer raw-key cache and completed block pools, select the
+     * top compressed blocks plus the incomplete tail per query, and
+     * attend only over those token positions. */
+    u32 layer   = op_param(c, 0);
+    u32 ratio   = op_param(c, 1);
+    u32 top_k   = op_param(c, 2);
+    u32 idx_nh  = op_param(c, 3);
+    u32 idx_dim = op_param(c, 4);
+    u32 k_st    = op_param(c, 5);
+    u32 p_st    = op_param(c, 6);
+    u32 theta_bits = op_param(c, 7);
+    u32 rope_dim = op_param(c, 8);
+    float theta;
+    memcpy(&theta, &theta_bits, sizeof(theta));
+
+    KvCache *kc = c->g->plan ? c->g->plan->cache : NULL;
+    if (!kc || !kc->std || layer >= kc->n_layer) return false;
+    AttnKvCache *akc = &kc->std[layer];
+    if (!akc->k || !akc->v) return false;
+
+    if (k_st >= c->g->n_state || p_st >= c->g->n_state ||
+        ratio == 0 || top_k == 0 || idx_nh == 0 || idx_dim == 0 ||
+        rope_dim == 0 || rope_dim > idx_dim)
+        return false;
+
+    float *kcache = (float *)c->g->state[k_st];
+    float *pcache = (float *)c->g->state[p_st];
+    if (!kcache || !pcache || !c->node->weights[0] ||
+        !c->node->src2[0])
+        return false;
+    TensorInfo *t_knorm = c->node->weights[0];
+    if (t_knorm->n_element < idx_dim || c->od != c->q_dim) return false;
+
+    u32 n_head = c->cfg->n_head;
+    u32 n_kv   = c->cfg->n_kv_head;
+    u32 hd     = c->cfg->head_dim;
+    u32 khd    = c->cfg->kv_head_dim ? c->cfg->kv_head_dim : hd;
+    if (n_kv == 0 || n_head % n_kv != 0 || hd != khd) return false;
+    u32 gqa = n_head / n_kv;
+    u32 hs  = akc->cap * khd;
+
+    u32 n_tok = c->r;
+    u32 base  = c->base;
+    u32 pos0  = c->pos + base;
+    if ((u64)pos0 + n_tok > c->s->ctx_size) return false;
+
+    float *q    = op_src(c, 0);
+    float *k    = op_src(c, 1);
+    float *v    = op_src(c, 2);
+    float *iq   = op_src(c, 3);
+    float *ikr  = (float *)c->node->src2[0]->data;
+    u32 q_dim   = c->q_dim;
+    u32 kv_dim  = c->kv_dim;
+
+    KvRadixCache *radix = (KvRadixCache *)c->g->plan->radix;
+    u32 *slots = NULL;
+    if (radix) {
+        if (radix->req.len < pos0 + n_tok) return false;
+        slots = radix->req.slots;
+    }
+
+    /* Write K/V into the standard attention cache. */
+    for (u32 i = 0; i < n_tok; i++) {
+        u32 pos = pos0 + i;
+        u32 slot = slots ? slots[pos] : pos;
+        if (slot >= akc->cap) return false;
+        const float *kr = k + (u64)(base + i) * kv_dim;
+        const float *vr = v + (u64)(base + i) * kv_dim;
+        for (u32 h = 0; h < n_kv; h++) {
+            memcpy(akc->k + (u64)h * hs + (u64)slot * khd,
+                   kr + (u64)h * khd, (size_t)khd * sizeof(float));
+            memcpy(akc->v + (u64)h * hs + (u64)slot * khd,
+                   vr + (u64)h * khd, (size_t)khd * sizeof(float));
+        }
+    }
+    akc->n = pos0 + n_tok;
+
+    float *knorm = smalloc((u64)idx_dim * sizeof(float));
+    float *mean  = smalloc((u64)idx_dim * sizeof(float));
+    u32 heap_cap = top_k / ratio;
+    if (heap_cap == 0) {
+        sfree(knorm); sfree(mean);
+        return false;
+    }
+    float *heap_val = smalloc((u64)heap_cap * sizeof(float));
+    u32   *heap_idx = smalloc((u64)heap_cap * sizeof(u32));
+    u32   *sel_pos  = smalloc((u64)(top_k + ratio + 1) * sizeof(u32));
+    bool ok = false;
+    if (!knorm || !mean || !heap_val || !heap_idx || !sel_pos) goto done;
+    tensor_get_f32_batch(t_knorm, 0, idx_dim, knorm);
+
+    /* Cache raw indexer keys for this chunk. */
+    for (u32 i = 0; i < n_tok; i++) {
+        memcpy(kcache + (u64)(pos0 + i) * idx_dim,
+               ikr + (u64)(base + i) * idx_dim,
+               (size_t)idx_dim * sizeof(float));
+    }
+
+    /* Pool any blocks completed inside this chunk. */
+    for (u32 i = 0; i < n_tok; i++) {
+        u32 pos = pos0 + i;
+        if ((pos + 1) % ratio != 0) continue;
+        u32 block = (pos + 1) / ratio - 1;
+        u64 start = (u64)block * ratio;
+        for (u32 d = 0; d < idx_dim; d++) {
+            float sum = 0.0f;
+            for (u32 j = 0; j < ratio; j++)
+                sum += kcache[(start + j) * idx_dim + d];
+            mean[d] = sum / (float)ratio;
+        }
+        qsa_norm_rope(mean, knorm, idx_dim, rope_dim, (u32)start, theta);
+        memcpy(pcache + (u64)block * idx_dim, mean,
+               (size_t)idx_dim * sizeof(float));
+    }
+
+    float *dst = c->dst;
+    float inv_idx = 1.0f / sqrtf((float)idx_dim);
+
+    for (u32 p = 0; p < n_tok; p++) {
+        u32 qpos = pos0 + p;
+        const float *qrow = q + (u64)(base + p) * q_dim;
+        const float *iqrow = iq + (u64)(base + p) * (u64)idx_nh * idx_dim;
+        float *drow = dst + (u64)p * q_dim;
+        memset(drow, 0, (size_t)q_dim * sizeof(float));
+
+        u32 complete = (qpos + 1) / ratio;
+        u32 heap_n = 0;
+        for (u32 b = 0; b < complete; b++) {
+            const float *pool = pcache + (u64)b * idx_dim;
+            float score = 0.0f;
+            for (u32 h = 0; h < idx_nh; h++) {
+                const float *qh = iqrow + (u64)h * idx_dim;
+                float dot = 0.0f;
+                for (u32 d = 0; d < idx_dim; d++) dot += qh[d] * pool[d];
+                if (dot > 0.0f) score += dot;
+            }
+            score *= inv_idx;
+            qsa_heap_add(heap_val, heap_idx, &heap_n, heap_cap, score, b);
+        }
+
+        u32 n_sel = 0;
+        u32 sel_cap = top_k + ratio + 1;
+        for (u32 j = 0; j < heap_n; j++) {
+            u64 start = (u64)heap_idx[j] * ratio;
+            for (u32 j2 = 0; j2 < ratio; j2++) {
+                if (n_sel >= sel_cap) goto done;
+                sel_pos[n_sel++] = (u32)(start + j2);
+            }
+        }
+        u32 tail_start = complete * ratio;
+        for (u32 pk = tail_start; pk <= qpos; pk++) {
+            if (n_sel >= sel_cap) goto done;
+            sel_pos[n_sel++] = pk;
+        }
+        if (n_sel == 0) sel_pos[n_sel++] = qpos;
+
+        for (u32 h = 0; h < n_head; h++) {
+            const float *qh = qrow + (u64)h * hd;
+            u32 kv_h = h / gqa;
+            const float *kh_base = akc->k + (u64)kv_h * hs;
+            const float *vh_base = akc->v + (u64)kv_h * hs;
+            float *oh = drow + (u64)h * hd;
+
+            for (u32 t = 0; t < n_sel; t++) {
+                u32 pk = sel_pos[t];
+                u32 slot = slots ? slots[pk] : pk;
+                if (slot >= akc->cap) goto done;
+                const float *kr = kh_base + (u64)slot * khd;
+                float sum = 0.0f;
+                for (u32 d = 0; d < khd; d++) sum += qh[d] * kr[d];
+                c->scr[t] = sum * c->scale;
+            }
+            softmax(c->scr, n_sel);
+
+            for (u32 t = 0; t < n_sel; t++) {
+                u32 pk = sel_pos[t];
+                u32 slot = slots ? slots[pk] : pk;
+                const float *vr = vh_base + (u64)slot * khd;
+                float w = c->scr[t];
+                for (u32 d = 0; d < khd; d++) oh[d] += w * vr[d];
+            }
+        }
+    }
+    ok = true;
+
+done:
+    sfree(knorm);
+    sfree(mean);
+    sfree(heap_val);
+    sfree(heap_idx);
+    sfree(sel_pos);
+    return ok;
+}
+
 static bool op_attn(OpCtx *c) {
     /* Write the batch's K/V into the plan's cache at positions
      * pos..pos+n-1, then attend causally over the cached keys (rows
@@ -1530,6 +1772,7 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_MAMBA2_CONV:    return op_mamba2_conv(c);
         case OP_MAMBA2_SCAN:    return op_mamba2_scan(c);
         case OP_ATTN:           return op_attn(c);
+        case OP_QSA_ATTN:       return op_qsa_attn(c);
         case OP_L2_NORM:        return ink_op_l2_norm(c);
         case OP_RMS_NORM_VEC_NW:return ink_op_rms_norm_vec_nw(c);
         case OP_CONCAT:         return ink_op_concat(c);

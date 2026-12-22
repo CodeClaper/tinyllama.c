@@ -780,16 +780,18 @@ static GraphNode *q4_dense_attention(Session *s, Graph *g,
     u32 q_dim  = c->n_head * hd;
     u32 kv_dim = c->n_kv_head * khd;
 
-    /* ---- TODO: QSA indexer --------------------------------------
-     * For ws->compress_ratio[l] > 0, build the indexer q/k cache, pool
-     * the past keys by that ratio, top-k the blocks, expand them plus
-     * the tail into an additive sparse mask, and pass that mask to
-     * graph_attn_mask() below.  Until that op exists this falls back
-     * to dense causal attention (numerically NOT equivalent). */
-    if (ws->compress_ratio[l] > 0 &&
-        lw->tensors[TENSOR_INDEXER_Q_PROJ] != NULL) {
-        slog(WARN, "qwen4exp: QSA layer %u not implemented; using dense attention", l);
-    }
+    /* ---- QSA indexer --------------------------------------------- */
+    TensorInfo *t_iq  = lw->tensors[TENSOR_INDEXER_Q_PROJ];
+    TensorInfo *t_ik  = lw->tensors[TENSOR_INDEXER_K_PROJ];
+    TensorInfo *t_iqn = lw->tensors[TENSOR_INDEXER_Q_NORM];
+    TensorInfo *t_ikn = lw->tensors[TENSOR_INDEXER_K_NORM];
+    bool use_qsa = ws->compress_ratio[l] > 0 && t_iq && t_ik && t_iqn &&
+                   t_ikn && ws->index_k_cache && ws->index_pool_cache &&
+                   ws->index_k_cache[l] && ws->index_pool_cache[l] &&
+                   ws->index_n_head && ws->index_head_dim &&
+                   c->rope_dim <= ws->index_head_dim;
+    if (ws->compress_ratio[l] > 0 && !use_qsa)
+        slog(WARN, "qwen4exp: QSA layer %u missing tensors/state; using dense attention", l);
 
     /* Q projection emits [Q | gate] interleaved per head. */
     GraphNode *fq = q4_mm(g, x, t_q, 2 * q_dim, ne);
@@ -813,7 +815,38 @@ static GraphNode *q4_dense_attention(Session *s, Graph *g,
     if (q == GRAPH_NODE_NONE || k == GRAPH_NODE_NONE)
         return GRAPH_NODE_NONE;
 
-    GraphNode *attn = graph_attn(g, q, k, v, l, 0);
+    GraphNode *attn;
+    if (use_qsa) {
+        u32 ih   = ws->index_n_head;
+        u32 idim = ws->index_head_dim;
+        u32 ratio = ws->compress_ratio[l];
+
+        GraphNode *idx_q = q4_mm(g, x, t_iq, ih * idim, ne);
+        if (idx_q == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+        idx_q = graph_rms_norm_heads(g, idx_q, t_iqn,
+                                     ih, idim, idim, idim);
+        if (idx_q == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+        idx_q = graph_rope(g, idx_q, ws->rope_theta, ih, idim, c->rope_dim);
+        if (idx_q == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+        GraphNode *idx_k_raw = q4_mm(g, x, t_ik, idim, ne);
+        if (idx_k_raw == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+        BackendType sb = graph_layer_backend(s, l);
+        u64 n_blocks = ((u64)s->ctx_size + ratio - 1) / ratio;
+        u32 k_st = graph_state(g, ws->index_k_cache[l],
+                (size_t)s->ctx_size * idim * sizeof(float), sb);
+        u32 p_st = graph_state(g, ws->index_pool_cache[l],
+                (size_t)n_blocks * idim * sizeof(float), sb);
+        if (k_st == GRAPH_STATE_NONE || p_st == GRAPH_STATE_NONE)
+            return GRAPH_NODE_NONE;
+
+        attn = graph_qsa_attn(g, q, k, v, idx_q, idx_k_raw, t_ikn,
+                              l, ratio, ws->index_top_k, ih, idim,
+                              k_st, p_st, ws->rope_theta, c->rope_dim);
+    } else {
+        attn = graph_attn(g, q, k, v, l, 0);
+    }
     if (attn == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
 
     /* Multiply attention output by sigmoid(gate half of fused Q). */

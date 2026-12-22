@@ -70,6 +70,7 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
             return n->params[2] + 2 * n->params[3] * n->params[4];
         case OP_MAMBA2_SCAN:      return n->params[5];
         case OP_ATTN:
+        case OP_QSA_ATTN:
         case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
         case OP_MOE:
         case OP_MOE_SWIGLU:

@@ -49,6 +49,7 @@ static int op_stat_class(GraphOp op) {
         case OP_MATMULARRY:     return ST_MM;
         case OP_MATMUL_T:       return ST_MM_T;
         case OP_ATTN:
+        case OP_QSA_ATTN:
         case OP_REL_ATTN:       return ST_ATTN;
         case OP_SHORT_CONV:     return ST_SSM;
         case OP_MOE:
@@ -681,6 +682,31 @@ GraphNode *graph_attn_mask(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
     return node_add(g, OP_ATTN, (GraphNode *[]){ q, k, v, mask }, NULL, params, 2);
 }
 
+GraphNode *graph_qsa_attn(Graph *g,
+                          GraphNode *q, GraphNode *k, GraphNode *v,
+                          GraphNode *idx_q, GraphNode *idx_k_raw,
+                          TensorInfo *idx_k_norm,
+                          u32 layer, u32 ratio, u32 top_k,
+                          u32 idx_n_head, u32 idx_dim,
+                          u32 k_cache_state, u32 pool_cache_state,
+                          float rope_theta, u32 rope_dim) {
+    if (!g || !q || !k || !v || !idx_q || !idx_k_raw || !idx_k_norm ||
+        ratio == 0 || top_k == 0 || idx_n_head == 0 || idx_dim == 0 ||
+        rope_dim == 0 || rope_dim > idx_dim ||
+        k_cache_state >= g->n_state || pool_cache_state >= g->n_state)
+        return GRAPH_NODE_NONE;
+    u32 theta_bits;
+    memcpy(&theta_bits, &rope_theta, sizeof(theta_bits));
+    u32 params[] = { layer, ratio, top_k, idx_n_head, idx_dim,
+                     k_cache_state, pool_cache_state, theta_bits, rope_dim };
+    GraphNode *n = node_add(g, OP_QSA_ATTN,
+                    (GraphNode *[]){ q, k, v, idx_q },
+                    (TensorInfo *[]){ idx_k_norm, NULL, NULL, NULL },
+                    params, 9);
+    if (n) n->src2[0] = idx_k_raw;
+    return n;
+}
+
 GraphNode *graph_rope(Graph *g, GraphNode *src, float theta,
                       u32 n_heads, u32 head_dim, u32 rope_dim) {
     if (!g || !src) return GRAPH_NODE_NONE;
@@ -872,6 +898,7 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
         case OP_NARROW:
             return node->params[1];                     /* length               */
         case OP_ATTN:
+        case OP_QSA_ATTN:
         case OP_REL_ATTN:
             return c->n_head * c->head_dim;
         case OP_MOE:
@@ -1143,7 +1170,7 @@ static bool cache_build_attn_kvcache(Graph *g, Session *s) {
     memset(used, 0, sizeof(used));
     memset(lb, 0, sizeof(lb));
     for (GraphNode *n = g->head; n; n = n->next) {
-        if (n->op != OP_ATTN) continue;
+        if (n->op != OP_ATTN && n->op != OP_QSA_ATTN) continue;
         u32 l = n->params[0];
         if (l >= c->n_layer) continue;
         used[l] = 1;
@@ -1364,6 +1391,7 @@ static const char *op_name(GraphOp op) {
         case OP_EMBED:          return "embed";
         case OP_BIAS:           return "bias";
         case OP_ATTN:           return "attn";
+        case OP_QSA_ATTN:       return "qsa_attn";
         case OP_SSM_CONV:       return "ssm_conv";
         case OP_SSM_CONV_PLE: return "ssm_conv_ple";
         case OP_SSM_DELTA:      return "ssm_delta";
