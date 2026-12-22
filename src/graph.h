@@ -49,6 +49,7 @@ void  graph_state_free(void *ptr, BackendType backend);
 void  graph_state_zero(void *ptr, size_t bytes, BackendType backend);
 
 GraphNode *graph_input(Graph *g, u32 n_tokens);
+GraphNode *graph_ple_ids(Graph *g, u32 n_tokens, u32 n_heads);
 
 /* Generic building blocks added for the Inkling-2 family.  They are
  * deliberately architecture-neutral so other models can reuse them. */
@@ -74,6 +75,11 @@ GraphNode *graph_moe(Graph *g, GraphNode *cur,
                      TensorInfo *down, TensorInfo *exp_bias,
                      TensorInfo *gate_scale, TensorInfo *down_scale,
                      u32 n_exp, u32 n_used, u32 n_ff);
+GraphNode *graph_moe_swiglu(Graph *g, GraphNode *cur,
+                            TensorInfo *gate_inp,
+                            TensorInfo *gate_exps, TensorInfo *up_exps,
+                            TensorInfo *down_exps,
+                            u32 n_exp, u32 n_used, u32 n_ff);
 GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate);
 
 /* Generic atomic tensor primitives used by newer architectures. */

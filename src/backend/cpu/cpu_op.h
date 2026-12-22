@@ -13,4 +13,7 @@
  */
 bool cpu_graph_op(OpCtx *c);
 
+/* Shared host implementation for the generic SwiGLU MoE op. */
+bool cpu_op_moe_swiglu(OpCtx *c);
+
 #endif

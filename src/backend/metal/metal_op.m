@@ -31,6 +31,7 @@
 
 #include "../../def.h"
 #include "../../model/model.h"
+#include "../cpu/cpu_op.h"
 #include "metal.h"
 #include "metal_internal.h"
 #include "metal_op.h"
@@ -228,9 +229,12 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
     if (!n) return 0;
     switch (n->op) {
         case OP_INPUT:            return 0;
-        case OP_MATMUL_T:         return (u32)n->weights[0]->dim[1];
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
         case OP_MATMUL:
-        case OP_MATMULARRY:       return (u32)n->weights[0]->dim[0];
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
         case OP_EMBED:            return cfg->n_embd;
         case OP_RMS_NORM:         return n->weights[0]
                                          ? (u32)n->weights[0]->n_element : 0;
@@ -243,6 +247,7 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
         case OP_ATTN:
         case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
         case OP_MOE:
+        case OP_MOE_SWIGLU:
         case OP_MIX:
         case OP_CTRL:             return cfg->n_embd;
         case OP_CONCAT:           return n->params[0] + n->params[1];
@@ -334,6 +339,11 @@ static bool metal_op_matmul(OpCtx *c) {
     bool tr        = (c->node->op == OP_MATMUL_T);
     u64 rows       = tr ? (u64)w->dim[1] : (u64)w->dim[0];
     u64 cols       = tr ? (u64)w->dim[0] : (u64)w->dim[1];
+    if (w->ndim == 1) {
+        rows = 1;
+        cols = (u64)w->dim[0];
+        tr   = false;
+    }
     id<MTLBuffer> wb = metal_i_weight(w);
     if (!wb) return false;
     id<MTLBuffer> xb, yb;
@@ -1037,6 +1047,7 @@ bool metal_graph_op(OpCtx *c) {
         case OP_MIX:            return ink_op_mix(c);
         case OP_CTRL:           return ink_op_ctrl(c);
         case OP_MOE:            return ink_op_moe(c);
+        case OP_MOE_SWIGLU:     return cpu_op_moe_swiglu(c);
         case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         default:                return false;
     }

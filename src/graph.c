@@ -51,7 +51,8 @@ static int op_stat_class(GraphOp op) {
         case OP_ATTN:
         case OP_REL_ATTN:       return ST_ATTN;
         case OP_SHORT_CONV:     return ST_SSM;
-        case OP_MOE:            return ST_MM;
+        case OP_MOE:
+        case OP_MOE_SWIGLU:     return ST_MM;
         case OP_L2_NORM:
         case OP_RMS_NORM_VEC_NW:
         case OP_CONCAT:
@@ -74,6 +75,7 @@ static int op_stat_class(GraphOp op) {
         case OP_BMM:              return ST_MM;
         case OP_BROADCAST_MUL:    return ST_BIN;
         case OP_SIGMOID:
+        case OP_PLE_IDS:
         case OP_SIGNED_SQRT:
         case OP_GROUP_REDUCE:
         case OP_TOPK:
@@ -314,6 +316,21 @@ GraphNode *graph_moe(Graph *g, GraphNode *cur,
     return n;
 }
 
+GraphNode *graph_moe_swiglu(Graph *g, GraphNode *cur,
+                            TensorInfo *gate_inp,
+                            TensorInfo *gate_exps, TensorInfo *up_exps,
+                            TensorInfo *down_exps,
+                            u32 n_exp, u32 n_used, u32 n_ff) {
+    if (!g || !cur || !gate_inp || !gate_exps || !up_exps || !down_exps ||
+        n_exp == 0 || n_used == 0 || n_used > n_exp || n_ff == 0)
+        return GRAPH_NODE_NONE;
+    u32 params[] = { n_exp, n_used, n_ff };
+    return node_add(g, OP_MOE_SWIGLU,
+                    (GraphNode *[]){ cur, NULL, NULL, NULL },
+                    (TensorInfo *[]){ gate_inp, gate_exps, up_exps, down_exps },
+                    params, 3);
+}
+
 GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate) {
     if (!g || !a || !gate) return GRAPH_NODE_NONE;
     return node_add(g, OP_SIGMOID_MUL,
@@ -423,6 +440,20 @@ GraphNode *graph_input(Graph *g, u32 n_tokens) {
     return node;
 }
 
+GraphNode *graph_ple_ids(Graph *g, u32 n_tokens, u32 n_heads) {
+    if (!g || n_tokens == 0 || n_heads == 0) return GRAPH_NODE_NONE;
+
+    u32 params[] = { n_heads };
+    GraphNode *node = node_add(g, OP_PLE_IDS,
+                               (GraphNode *[]){ NULL, NULL, NULL, NULL },
+                               NULL, params, 1);
+    if (!node) return GRAPH_NODE_NONE;
+
+    node->ne[0] = n_tokens;       /* capacity: [n_tokens][n_heads] */
+    node->nb[0] = sizeof(u32);
+    return node;
+}
+
 GraphNode *graph_rms_norm(Graph *g, GraphNode *src, TensorInfo *weight) {
     if (!g || !src || !weight) return GRAPH_NODE_NONE;
     return node_add(g, OP_RMS_NORM, (GraphNode *[]){ src, NULL, NULL, NULL },
@@ -440,7 +471,8 @@ GraphNode *graph_rms_norm_heads(Graph *g, GraphNode *src, TensorInfo *weight,
 }
 
 GraphNode *graph_mul_mat(Graph *g, GraphNode *src, TensorInfo *weight, bool trans) {
-    if (!g || !src || !weight || weight->ndim < 2) return GRAPH_NODE_NONE;
+    if (!g || !src || !weight || weight->ndim < 1) return GRAPH_NODE_NONE;
+    if (weight->ndim == 1) trans = false;         /* 1-D weight is [1 x in] */
     return node_add(g, trans ? OP_MATMUL_T : OP_MATMUL, (GraphNode *[]){ src, NULL, NULL, NULL },
                     (TensorInfo *[]){ weight, NULL, NULL, NULL }, NULL, 0);
 }
@@ -800,10 +832,13 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
     switch (node->op) {
         case OP_INPUT:
             return 0;
+        case OP_PLE_IDS:
+            return node->params[0];                     /* ids per token         */
         case OP_MATMUL_T:
         case OP_MATMUL:
         case OP_MATMULARRY: {
             TensorInfo *w = node->weights[0];
+            if (w->ndim == 1) return 1;              /* row vector: [1 x in]  */
             return (u32)(node->op == OP_MATMUL_T ? w->dim[1] : w->dim[0]);
         }
         case OP_EMBED:
@@ -840,6 +875,7 @@ static u32 node_out_dim(const GraphNode *node, const u32 *dims, const ArchConfig
         case OP_REL_ATTN:
             return c->n_head * c->head_dim;
         case OP_MOE:
+        case OP_MOE_SWIGLU:
         case OP_MIX:
         case OP_CTRL:
             return c->n_embd;
@@ -927,9 +963,15 @@ static bool arena_plan(Graph *g, Session *s) {
     for (u32 i = 0; i < n_node; i++) {
         const GraphNode *node = nodes[i];
         u32 rows = node_cap_rows(node, sink[i] != 0, s->n_ubatch);
-        need[i] = align16((node->op == OP_INPUT)
-                              ? (size_t)node->ne[0] * sizeof(u32)
-                              : (size_t)rows * dims[i] * sizeof(float));
+        size_t raw_bytes;
+        if (node->op == OP_INPUT) {
+            raw_bytes = (size_t)node->ne[0] * sizeof(u32);
+        } else if (node->op == OP_PLE_IDS) {
+            raw_bytes = (size_t)node->ne[0] * node->params[0] * sizeof(u32);
+        } else {
+            raw_bytes = (size_t)rows * dims[i] * sizeof(float);
+        }
+        need[i] = align16(raw_bytes);
     }
 
     /* release[i] = index of the last node consuming node i. */
@@ -1304,6 +1346,7 @@ static const char *backend_name(BackendType backend) {
 static const char *op_name(GraphOp op) {
     switch (op) {
         case OP_INPUT:          return "input";
+        case OP_PLE_IDS:        return "ple_ids";
         case OP_ADD:            return "add";
         case OP_MUL:            return "mul";
         case OP_MATMUL:         return "matmul";
@@ -1335,6 +1378,7 @@ static const char *op_name(GraphOp op) {
         case OP_MIX:            return "mix";
         case OP_CTRL:           return "ctrl";
         case OP_MOE:            return "moe";
+        case OP_MOE_SWIGLU:     return "moe_swiglu";
         case OP_SIGMOID_MUL:    return "sigmoid_mul";
         case OP_RMS_NORM_GROUPS:return "rms_groups";
         case OP_GROUP_REDUCE:   return "group_reduce";
@@ -1530,8 +1574,40 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
         return false;
     }
 
-    /* Bind the batch's token ids into each OP_INPUT leaf. */
+    /* Bind the batch's token ids into each OP_INPUT leaf and compute the
+     * host-side PLE n-gram row ids for each OP_PLE_IDS leaf. */
     for (GraphNode *node = g->head; node; node = node->next) {
+        if (node->op == OP_PLE_IDS) {
+            if (n > (u32)node->ne[0]) {
+                slog(WARN, "graph_compute: batch of %u exceeds PLE id capacity", n);
+                return false;
+            }
+            if (!s->ops.ple_ids) {
+                slog(WARN, "graph_compute: graph needs PLE ids but architecture has no hook");
+                return false;
+            }
+            u32 stride = node->params[0];
+            u32 *ids = smalloc((u64)n * stride * sizeof(u32));
+            if (!ids) return false;
+            bool ok = s->ops.ple_ids(s, ids, pos, n, stride);
+            if (ok) {
+#ifdef GPU_BUILD
+                if (node->backend == BACKEND_CUDA) {
+                    if (cudaMemcpy(node->data, ids, (size_t)n * stride * sizeof(u32),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        ok = false;
+                    }
+                } else
+#endif
+                {
+                    memcpy(node->data, ids, (size_t)n * stride * sizeof(u32));
+                }
+            }
+            sfree(ids);
+            if (!ok) return false;
+            continue;
+        }
         if (node->op != OP_INPUT) continue;
         if (n > (u32)node->ne[0]) {
             slog(WARN, "graph_compute: batch of %u exceeds graph capacity", n);
@@ -1583,7 +1659,7 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
     /* Walk the graph in build order (== topo order). */
     for (u32 i = 0; i < n_node; i++) {
         GraphNode *node = nodes[i];
-        if (node->op == OP_INPUT) continue;
+        if (node->op == OP_INPUT || node->op == OP_PLE_IDS) continue;
         u32 od   = dims[i];
         u32 r    = sink[i] ? 1u : n;            /* sink: last batch row only */
         u32 base = sink[i] ? n - 1 : 0;         /* batch row of local row 0  */
@@ -1616,7 +1692,7 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
     /* Sink output (last row of the LM head) → session logits.
      * A CUDA arena hands the slot back through one D2H. */
     for (u32 i = 0; i < n_node; i++) {
-        if (!sink[i] || nodes[i]->op == OP_INPUT) continue;
+        if (!sink[i] || nodes[i]->op == OP_INPUT || nodes[i]->op == OP_PLE_IDS) continue;
         u32 n = dims[i] < c->n_vocab ? dims[i] : c->n_vocab;
 #ifdef GPU_BUILD
         if (nodes[i]->backend == BACKEND_CUDA) {

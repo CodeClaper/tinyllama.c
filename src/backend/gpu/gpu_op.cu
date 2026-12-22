@@ -25,6 +25,7 @@
 extern "C" {
 #include "../../model/model.h"
 #include "../../slog.h"
+#include "../cpu/cpu_op.h"
 }
 
 /* ================================================================
@@ -53,9 +54,12 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
     if (!n) return 0;
     switch (n->op) {
         case OP_INPUT:            return 0;
-        case OP_MATMUL_T:         return (u32)n->weights[0]->dim[1];
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
         case OP_MATMUL:
-        case OP_MATMULARRY:       return (u32)n->weights[0]->dim[0];
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
         case OP_EMBED:            return cfg->n_embd;
         case OP_RMS_NORM:         return n->weights[0]
                                          ? (u32)n->weights[0]->n_element : 0;
@@ -68,6 +72,7 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
         case OP_ATTN:
         case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
         case OP_MOE:
+        case OP_MOE_SWIGLU:
         case OP_MIX:
         case OP_CTRL:             return cfg->n_embd;
         case OP_CONCAT:           return n->params[0] + n->params[1];
@@ -1019,6 +1024,11 @@ static bool gpu_op_rms_norm_heads(OpCtx *c) {
 static bool gpu_op_matmul(OpCtx *c) {
     TensorInfo *w = c->node->weights[0];
     bool tr       = (c->node->op == OP_MATMUL_T);
+    if (w->ndim == 1) {
+        u64 cols = (u64)w->dim[0];
+        const float *x = op_src(c, 0) + (u64)c->base * cols;
+        return gpu_matmul_dev(w, x, c->dst, c->r, 1, cols, false) == 0;
+    }
     u64 rows      = tr ? w->dim[1] : w->dim[0];
     u64 cols      = tr ? w->dim[0] : w->dim[1];
     const float *x = op_src(c, 0) + (u64)c->base * cols;
@@ -1535,6 +1545,7 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_MIX:            return gpu_host_fallback(c, ink_op_mix);
         case OP_CTRL:           return gpu_host_fallback(c, ink_op_ctrl);
         case OP_MOE:            return gpu_host_fallback(c, ink_op_moe);
+        case OP_MOE_SWIGLU:     return gpu_host_fallback(c, cpu_op_moe_swiglu);
         case OP_SIGMOID_MUL:    return gpu_host_fallback(c, ink_op_sigmoid_mul);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */

@@ -854,52 +854,156 @@ static GraphNode *q4_dense_ffn(Session *s, Graph *g,
 static GraphNode *q4_ffn(Session *s, Graph *g, Qwen4ExpWorkspace *ws,
                          u32 l, GraphNode *x) {
     LayerWeights *lw = &s->en->weights->layers[l];
-    if (!lw->tensors[TENSOR_FFN_GATE_INP])
+    TensorInfo *t_gi = lw->tensors[TENSOR_FFN_GATE_INP];
+    if (!t_gi)
         return q4_dense_ffn(s, g, ws, l, x);
 
-    /* TODO: routed MoE.
-     *   logits = x @ ffn_gate_inp            -> [n_expert]
-     *   probs  = graph_softmax(logits)       -> [n_expert]
-     *   top    = graph_topk(probs, n_expert_used)
-     *   for each selected expert:
-     *       gate = silu(x @ ffn_gate_exps[e])
-     *       up   = x @ ffn_up_exps[e]
-     *       out += weight[e] * ((gate * up) @ ffn_down_exps[e])
-     * Needs a dedicated OP_MOE_SWIGLU (or extended OP_MOE): the existing
-     * graph_moe/OP_MOE is Inkling-2 SiTU + fused gate_up and cannot
-     * consume separate gate/up/down expert tensors with SwiGLU.
-     *
-     * Shared expert can already be composed with current ops:
-     *   sg  = silu(x @ ffn_gate_shexp)
-     *   su  = x @ ffn_up_shexp
-     *   sh  = (sg * su) @ ffn_down_shexp
-     *   sh *= sigmoid(x @ ffn_gate_inp_shexp)   // broadcast_mul(1, n_embd)
-     *   result = routed + sh
-     */
-    slog(WARN, "qwen4exp: routed MoE layer %u not implemented yet", l);
-    return GRAPH_NODE_NONE;
+    TensorInfo *t_ge = lw->tensors[TENSOR_FFN_GATE_EXPS];
+    TensorInfo *t_ue = lw->tensors[TENSOR_FFN_UP_EXPS];
+    TensorInfo *t_de = lw->tensors[TENSOR_FFN_DOWN_EXPS];
+    if (!t_ge || !t_ue || !t_de ||
+        ws->n_expert == 0 || ws->n_expert_used == 0 ||
+        ws->expert_ffn_hidden == 0) {
+        slog(WARN, "qwen4exp: layer %u incomplete routed MoE tensors", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    GraphNode *routed = graph_moe_swiglu(
+        g, x, t_gi, t_ge, t_ue, t_de,
+        ws->n_expert, ws->n_expert_used, ws->expert_ffn_hidden);
+    if (routed == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    TensorInfo *t_gs  = lw->tensors[TENSOR_FFN_GATE_SHEXP];
+    TensorInfo *t_us  = lw->tensors[TENSOR_FFN_UP_SHEXP];
+    TensorInfo *t_ds  = lw->tensors[TENSOR_FFN_DOWN_SHEXP];
+    TensorInfo *t_gis = lw->tensors[TENSOR_FFN_GATE_INP_SHEXP];
+    if (!t_gs && !t_us && !t_ds && !t_gis)
+        return routed;
+    if (!t_gs || !t_us || !t_ds || !t_gis || ws->shared_ffn_hidden == 0) {
+        slog(WARN, "qwen4exp: layer %u incomplete shared expert tensors", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    u32 ne = s->cfg.n_embd;
+    u32 sf = ws->shared_ffn_hidden;
+
+    GraphNode *sg = q4_mm(g, x, t_gs, sf, ne);
+    GraphNode *su = q4_mm(g, x, t_us, sf, ne);
+    if (sg == GRAPH_NODE_NONE || su == GRAPH_NODE_NONE)
+        return GRAPH_NODE_NONE;
+
+    sg = graph_silu(g, sg);
+    if (sg == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *h = graph_binary(g, OP_MUL, sg, su);
+    if (h == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *shared = q4_mm(g, h, t_ds, ne, sf);
+    if (shared == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    /* Shared expert output * sigmoid(ffn_gate_inp_shexp @ x). */
+    GraphNode *sgate = q4_mm(g, x, t_gis, 1, ne);
+    if (sgate == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    sgate = graph_sigmoid(g, sgate);
+    if (sgate == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    shared = graph_broadcast_mul(g, sgate, shared, 1, ne);
+    if (shared == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+
+    return graph_binary(g, OP_ADD, routed, shared);
 }
 
-/* ---- PLE globals / stubs ---------------------------------------- */
-/* TODO: replace this with the host-computed n-gram row-id leaf:
- * ple_rows[t][h] = hash(ctx[t], ctx[t-1], ...) % vocab[h] + offset[h].
- * graph_execute() currently only seeds token ids into OP_INPUT, so this
- * needs either a new OP_PLE_HASH or an extra host-seeded graph leaf. */
-static GraphNode *q4_ple_ids_input(Graph *g, u32 n_tokens) {
-    (void)g; (void)n_tokens;
-    return GRAPH_NODE_NONE;
+/* ---- PLE globals / n-gram ids ----------------------------------- */
+/* Host-side n-gram hash: for each token i and n-gram size n = 2..N,
+ *   mixed = ctx[0]*mult[0] ^ ... ^ ctx[n-1]*mult[n-1]
+ *   row[h] = mixed % vocab[h] + offset[h], h = (n-2)*heads_per_ngram+g.
+ * History comes from s->tokens (graph_execute copies the chunk there
+ * before running the graph); missing history / EOS resets the context. */
+static bool qwen4exp_fill_ple_ids(Session *s, u32 *dst, u32 pos, u32 n,
+                                  u32 stride) {
+    Qwen4ExpWorkspace *ws = (Qwen4ExpWorkspace *)s->arch_data;
+    if (!ws || !dst || !s->tokens || !ws->ple_ngram_size ||
+        !ws->ple_n_heads || stride < ws->ple_n_heads)
+        return false;
+
+    u32 ngram = ws->ple_ngram_size;
+    u32 per   = ws->ple_heads_per_ngram;
+    u32 nh    = ws->ple_n_heads;
+    if (ngram < 2 || ngram > 64 || per == 0 || nh == 0 ||
+        per * (ngram - 1) != nh || !ws->ple_layer_multipliers ||
+        !ws->ple_head_offsets || !ws->ple_head_vocab_sizes) {
+        slog(WARN, "qwen4exp: invalid PLE hash metadata");
+        return false;
+    }
+
+    u32 eos = ws->ple_eos_id >= 0 ? (u32)ws->ple_eos_id : 0;
+    u32 ctx[64];
+
+    for (u32 i = 0; i < n; i++) {
+        u32 abs = pos + i;
+        ctx[0] = s->tokens[abs];
+
+        bool cut = false;
+        for (u32 s_idx = 1; s_idx < ngram; s_idx++) {
+            if (!cut && abs >= s_idx) {
+                u32 t = s->tokens[abs - s_idx];
+                if (t == eos) cut = true;
+                ctx[s_idx] = cut ? eos : t;
+            } else {
+                cut = true;
+                ctx[s_idx] = eos;
+            }
+        }
+
+        u32 *out = dst + (u64)i * stride;
+        for (u32 gn = 2; gn <= ngram; gn++) {
+            u64 mixed = (u64)ctx[0] * ws->ple_layer_multipliers[0];
+            for (u32 j = 1; j < gn; j++)
+                mixed ^= (u64)ctx[j] * ws->ple_layer_multipliers[j];
+
+            u32 base = (gn - 2) * per;
+            for (u32 g = 0; g < per; g++) {
+                u32 h = base + g;
+                u64 vocab = ws->ple_head_vocab_sizes[h];
+                if (vocab == 0) return false;
+                u64 row = mixed % vocab + ws->ple_head_offsets[h];
+                if (row > UINT32_MAX) return false;
+                out[h] = (u32)row;
+            }
+        }
+    }
+    return true;
 }
 
-/* TODO: implement dilated depthwise causal conv for PLE:
- *   out[c,t] = sum_k w[k,c] * x[c, t - (k-1)*dilation], then SiLU.
- * graph_short_conv() is Inkling-2 specific and non-dilated.
+static GraphNode *q4_ple_ids_input(Graph *g, u32 n_tokens, u32 n_heads) {
+    return graph_ple_ids(g, n_tokens, n_heads);
+}
+
+/* Dilated depthwise causal conv for PLE:
+ *   out[c,t] = silu(sum_k w[k,c] * x[c, t - (k-1)*dilation]).
  * State: ws->ple_conv_state[ple_idx], length
  *   (ws->ple_conv_kernel - 1) * ws->ple_dilation * ws->hc_dim floats. */
 static GraphNode *q4_ple_conv(Graph *g, Session *s, Qwen4ExpWorkspace *ws,
                               u32 l, u32 ple_idx, GraphNode *x) {
-    (void)g; (void)s; (void)ws; (void)l; (void)ple_idx; (void)x;
-    slog(WARN, "qwen4exp: dilated PLE conv op not implemented");
-    return GRAPH_NODE_NONE;
+    if (!g || !s || !ws || !x || ple_idx >= ws->n_ple_layers)
+        return GRAPH_NODE_NONE;
+    LayerWeights *lw = &s->en->weights->layers[l];
+    TensorInfo *t_conv = lw->tensors[TENSOR_PLE_CONV1D];
+    if (!t_conv || !ws->ple_conv_state || !ws->ple_conv_state[ple_idx] ||
+        ws->ple_conv_kernel == 0 || ws->ple_dilation == 0) {
+        slog(WARN, "qwen4exp: layer %u missing PLE conv tensors/state", l);
+        return GRAPH_NODE_NONE;
+    }
+
+    BackendType sb = graph_layer_backend(s, l);
+    size_t bytes = (size_t)ws->ple_conv_state_len * ws->hc_dim * sizeof(float);
+    u32 st = graph_state(g, ws->ple_conv_state[ple_idx], bytes, sb);
+    if (st == GRAPH_STATE_NONE) return GRAPH_NODE_NONE;
+
+    GraphNode *conv = graph_ssm_conv_ple(g, x, t_conv, st,
+                                         ws->ple_conv_kernel, ws->ple_dilation);
+    if (conv == GRAPH_NODE_NONE) return GRAPH_NODE_NONE;
+    return graph_silu(g, conv);
 }
 
 static GraphNode *q4_ple(Session *s, Graph *g, Qwen4ExpWorkspace *ws,
@@ -999,20 +1103,17 @@ static Graph *qwen4exp_graph_build(Session *s, u32 n_tokens) {
         wcur += c->n_embd;
     }
 
-    GraphNode *ple_ids = GRAPH_NODE_NONE;
-    if (ws->n_ple_layers > 0) {
-        ple_ids = q4_ple_ids_input(g, n_tokens);
-        if (ple_ids == GRAPH_NODE_NONE)
-            slog(WARN, "qwen4exp: PLE layers present but n-gram id leaf is not wired");
-    }
-
     for (u32 l = 0; l < ws->n_trunk_layer; l++) {
         graph_set_layer(g, l);
         LayerWeights *lw = &w->layers[l];
         u32 ple_idx = 0;
 
-        if (q4_ple_layer_index(ws, l, &ple_idx) &&
-            ple_ids != GRAPH_NODE_NONE) {
+        if (q4_ple_layer_index(ws, l, &ple_idx)) {
+            GraphNode *ple_ids = q4_ple_ids_input(g, n_tokens, ws->ple_n_heads);
+            if (ple_ids == GRAPH_NODE_NONE) {
+                slog(WARN, "qwen4exp: layer %u failed to build PLE id leaf", l);
+                goto fail;
+            }
             res_hc = q4_ple(s, g, ws, l, ple_idx, res_hc, ple_ids);
             if (res_hc == GRAPH_NODE_NONE) goto fail;
         }
@@ -1077,6 +1178,7 @@ const ArchOps qwen4exp_ops = {
     .reset             = qwen4exp_reset,
     .decode            = qwen4exp_decode,
     .graph_build       = qwen4exp_graph_build,
+    .ple_ids           = qwen4exp_fill_ple_ids,
     .chat_prompt       = chatml_prompt,
     .chat_continuation = chatml_continuation,
     .chat_conversation = chatml_conversation,

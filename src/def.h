@@ -431,6 +431,9 @@ typedef struct {
     int    (*decode)            (const u8 *raw, int raw_len, char *out, int max_len);
     /* Builds the static graph at ctx_size capacity (see graph_build). */
     Graph* (*graph_build)       (Session *s, u32 n_tokens);
+    /* Host-side PLE n-gram row ids for one batch chunk (optional).
+     * `dst` is [n][stride] u32; returns false on bad metadata. */
+    bool   (*ple_ids)            (Session *s, u32 *dst, u32 pos, u32 n, u32 stride);
     /* Chat prompt formatting.  chat_prompt lays out the first turn
      * (system + user + assistant header); chat_continuation appends a
      * user→assistant round after a previous reply.  Either may be NULL,
@@ -494,6 +497,7 @@ struct Session {
 
 typedef enum {
     OP_INPUT,           /* leaf: caller-seeded value, produced externally */
+    OP_PLE_IDS,         /* leaf: host-seeded n-gram row ids [n][stride]   */
     OP_ADD,             /* out = a + b                 (element-wise)     */
     OP_MUL,             /* out = a * b                 (element-wise)     */
     OP_MATMUL,          /* out = W @ x                 (mat-vec)          */
@@ -525,6 +529,7 @@ typedef enum {
     OP_MIX,             /* softmax mix over a bank of residual states     */
     OP_CTRL,            /* gated low-rank loop message controller         */
     OP_MOE,             /* sigmoid-routed SiTU mixture-of-experts         */
+    OP_MOE_SWIGLU,      /* softmax top-k SwiGLU mixture-of-experts        */
     OP_SIGMOID_MUL,     /* out = a * sigmoid(b), element-wise             */
 
     /* Generic atomic tensor primitives (architecture-neutral). */

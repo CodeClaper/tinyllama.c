@@ -37,9 +37,12 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
     if (!n) return 0;
     switch (n->op) {
         case OP_INPUT:            return 0;
-        case OP_MATMUL_T:         return (u32)n->weights[0]->dim[1];
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
         case OP_MATMUL:
-        case OP_MATMULARRY:       return (u32)n->weights[0]->dim[0];
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
         case OP_EMBED:            return cfg->n_embd;
         case OP_RMS_NORM:         return n->weights[0]
                                          ? (u32)n->weights[0]->n_element : 0;
@@ -52,6 +55,7 @@ static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
         case OP_ATTN:
         case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
         case OP_MOE:
+        case OP_MOE_SWIGLU:
         case OP_MIX:
         case OP_CTRL:             return cfg->n_embd;
         case OP_CONCAT:           return n->params[0] + n->params[1];
@@ -637,6 +641,14 @@ static bool op_group_reduce(OpCtx *c) {
 static bool op_matmul(OpCtx *c) {
     TensorInfo *w = c->node->weights[0];
     bool tr       = (c->node->op == OP_MATMUL_T);
+    if (w->ndim == 1) {
+        u32 in = (u32)w->dim[0];
+        if (c->od != 1) return false;
+        const float *x = op_src(c, 0) + (u64)c->base * in;
+        for (u32 p = 0; p < c->r; p++)
+            c->dst[p] = gguf_dot_batch(w, 0, in, x + (u64)p * in);
+        return true;
+    }
     u32 in        = (u32)(tr ? w->dim[0] : w->dim[1]);
     float *x      = op_src(c, 0) + (u64)c->base * in;
 
@@ -1063,6 +1075,105 @@ static bool op_ssm_conv_ple(OpCtx *c) {
     return true;
 }
 
+/* Softmax top-k SwiGLU MoE with separate gate/up/down expert tensors.
+ * Routed output already excludes the shared expert (built as ordinary
+ * graph matmuls by the architecture). */
+bool cpu_op_moe_swiglu(OpCtx *c) {
+    if (!c || !c->node || !c->dst) return false;
+
+    u32 n_exp  = op_param(c, 0);
+    u32 n_used = op_param(c, 1);
+    u32 n_ff   = op_param(c, 2);
+    u32 ne     = c->cfg->n_embd;
+    TensorInfo *t_gi = c->node->weights[0];
+    TensorInfo *t_ge = c->node->weights[1];
+    TensorInfo *t_ue = c->node->weights[2];
+    TensorInfo *t_dn = c->node->weights[3];
+
+    if (!t_gi || !t_ge || !t_ue || !t_dn || ne == 0 || c->od != ne ||
+        n_exp == 0 || n_used == 0 || n_used > n_exp || n_ff == 0)
+        return false;
+
+    u64 gate_elems = (u64)n_exp * n_ff * ne;
+    u64 down_elems = (u64)n_exp * ne * n_ff;
+    if ((u64)t_gi->n_element < (u64)n_exp * ne ||
+        (u64)t_ge->n_element < gate_elems ||
+        (u64)t_ue->n_element < gate_elems ||
+        (u64)t_dn->n_element < down_elems) {
+        slog(WARN, "moe_swiglu: expert tensor shape mismatch");
+        return false;
+    }
+
+    float *probs  = smalloc((u64)n_exp * sizeof(float));
+    u32   *chosen = smalloc((u64)n_used * sizeof(u32));
+    float *weights = smalloc((u64)n_used * sizeof(float));
+    float *hidden = smalloc((u64)n_ff * sizeof(float));
+    if (!probs || !chosen || !weights || !hidden) {
+        sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
+        return false;
+    }
+
+    const float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *x = src + ((u64)c->base + p) * ne;
+        float *dst = c->dst + (u64)p * ne;
+
+        /* Router: softmax over all experts, then top-k. */
+        for (u32 e = 0; e < n_exp; e++)
+            probs[e] = gguf_dot_batch(t_gi, (u64)e * ne, ne, x);
+        softmax(probs, n_exp);
+
+        for (u32 k = 0; k < n_used; k++) {
+            i32 best = -1;
+            float bestv = -INFINITY;
+            for (u32 e = 0; e < n_exp; e++) {
+                bool taken = false;
+                for (u32 j = 0; j < k; j++)
+                    if (chosen[j] == e) { taken = true; break; }
+                if (!taken && probs[e] > bestv) {
+                    bestv = probs[e];
+                    best = (i32)e;
+                }
+            }
+            if (best < 0) {
+                sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
+                return false;
+            }
+            chosen[k] = (u32)best;
+            weights[k] = probs[best];
+        }
+
+        /* norm_topk_prob = true in Qwen4-Exp. */
+        float wsum = 0.0f;
+        for (u32 k = 0; k < n_used; k++) wsum += weights[k];
+        float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+
+        memset(dst, 0, (size_t)ne * sizeof(float));
+
+        for (u32 k = 0; k < n_used; k++) {
+            u32 e = chosen[k];
+            float w = weights[k] * inv;
+            u64 gbase = (u64)e * n_ff * ne;
+            u64 dbase = (u64)e * ne * n_ff;
+
+            for (u32 r = 0; r < n_ff; r++) {
+                u64 off = gbase + (u64)r * ne;
+                float g = gguf_dot_batch(t_ge, off, ne, x);
+                float u = gguf_dot_batch(t_ue, off, ne, x);
+                hidden[r] = (g * sigmoid(g)) * u;
+            }
+            for (u32 j = 0; j < ne; j++) {
+                float v = gguf_dot_batch(t_dn, dbase + (u64)j * n_ff, n_ff,
+                                         hidden);
+                dst[j] += w * v;
+            }
+        }
+    }
+
+    sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
+    return true;
+}
+
 static bool op_ssm_delta(OpCtx *c) {
     /* Gated DeltaNet recurrence.  Sequential over rows by construction:
      * each row advances the recurrent state. */
@@ -1427,6 +1538,7 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_MIX:            return ink_op_mix(c);
         case OP_CTRL:           return ink_op_ctrl(c);
         case OP_MOE:            return ink_op_moe(c);
+        case OP_MOE_SWIGLU:     return cpu_op_moe_swiglu(c);
         case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */
