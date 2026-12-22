@@ -31,6 +31,45 @@ static u32 op_param(const OpCtx *c, int k) {
     return c->node->params[k];
 }
 
+/* Output width of a node, mirroring graph.c node_out_dim() for the
+ * cases needed by the generic atomic ops. */
+static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
+    if (!n) return 0;
+    switch (n->op) {
+        case OP_INPUT:            return 0;
+        case OP_MATMUL_T:         return (u32)n->weights[0]->dim[1];
+        case OP_MATMUL:
+        case OP_MATMULARRY:       return (u32)n->weights[0]->dim[0];
+        case OP_EMBED:            return cfg->n_embd;
+        case OP_RMS_NORM:         return n->weights[0]
+                                         ? (u32)n->weights[0]->n_element : 0;
+        case OP_RMS_NORM_HEADS:   return n->params[0] * n->params[3];
+        case OP_SIGMOID_GATE:     return n->params[0] * n->params[1];
+        case OP_SSM_DELTA:        return n->params[1] * n->params[3];
+        case OP_MAMBA2_CONV:
+            return n->params[2] + 2 * n->params[3] * n->params[4];
+        case OP_MAMBA2_SCAN:      return n->params[5];
+        case OP_ATTN:
+        case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
+        case OP_MOE:
+        case OP_MIX:
+        case OP_CTRL:             return cfg->n_embd;
+        case OP_CONCAT:           return n->params[0] + n->params[1];
+        case OP_SHORT_CONV:       return n->params[2];
+        case OP_RMS_NORM_GROUPS:  return n->params[0] * n->params[1];
+        case OP_GROUP_REDUCE:     return n->params[3] ? n->params[1]
+                                                     : n->params[0];
+        case OP_BROADCAST_MUL:    return n->params[0] * n->params[1];
+        case OP_TOPK:             return 2 * n->params[0];
+        case OP_GATHER_ROWS:      return n->params[0] * n->params[1];
+        case OP_BMM:              return n->params[0] * n->params[2];
+        case OP_WEIGHTED_SUM:     return n->params[1];
+        case OP_NARROW:           return n->params[1];
+        default:
+            return n->src[0] ? node_width(n->src[0], cfg) : 0;
+    }
+}
+
 /* ---- CPU compute kernels (moved from core.c) -------------------
  * Used only by the op_* functions below, so they live in this
  * translation unit.  The CUDA/Metal twins are device kernels in
@@ -533,6 +572,68 @@ static bool op_rms_norm(OpCtx *c) {
     return true;
 }
 
+static bool op_rms_norm_groups(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || c->od != (u32)n) return false;
+
+    TensorInfo *tw = c->node->weights[0];
+    float *w = NULL;
+    if (tw) {
+        if (tw->n_element < n) return false;
+        w = smalloc((size_t)n * sizeof(float));
+        if (!w) return false;
+        tensor_get_f32_batch(tw, 0, n, w);
+    }
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * n;
+        float *dp = c->dst + (u64)p * n;
+        for (u32 g = 0; g < ng; g++) {
+            const float *sg = sp + (u64)g * gs;
+            float *dg = dp + (u64)g * gs;
+            float ss = 0.0f;
+            for (u32 i = 0; i < gs; i++) ss += sg[i] * sg[i];
+            float scale = 1.0f / sqrtf(ss / (float)gs + DEFAULT_EPS);
+            const float *wg = w ? w + (u64)g * gs : NULL;
+            for (u32 i = 0; i < gs; i++)
+                dg[i] = sg[i] * scale * (wg ? wg[i] : 1.0f);
+        }
+    }
+    sfree(w);
+    return true;
+}
+
+static bool op_group_reduce(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u32 mode = op_param(c, 2), axis = op_param(c, 3);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || (mode != 0 && mode != 1) || (axis != 0 && axis != 1))
+        return false;
+    if ((axis == 0 && c->od != ng) || (axis == 1 && c->od != gs))
+        return false;
+
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * n;
+        float *dp = c->dst + (u64)p * c->od;
+        if (axis == 0) {
+            for (u32 g = 0; g < ng; g++) {
+                float sum = 0.0f;
+                for (u32 i = 0; i < gs; i++) sum += sp[(u64)g * gs + i];
+                dp[g] = mode ? sum / (float)gs : sum;
+            }
+        } else {
+            for (u32 i = 0; i < gs; i++) {
+                float sum = 0.0f;
+                for (u32 g = 0; g < ng; g++) sum += sp[(u64)g * gs + i];
+                dp[i] = mode ? sum / (float)ng : sum;
+            }
+        }
+    }
+    return true;
+}
+
 static bool op_matmul(OpCtx *c) {
     TensorInfo *w = c->node->weights[0];
     bool tr       = (c->node->op == OP_MATMUL_T);
@@ -586,6 +687,17 @@ static bool op_unary(OpCtx *c, void (*f)(float *, int)) {
 /* softmax() takes a u32 count; adapt it to the unary signature. */
 static void softmax_n(float *x, int n) { softmax(x, (u32)n); }
 
+static void sigmoid_n(float *x, int n) {
+    for (int i = 0; i < n; i++) x[i] = sigmoid(x[i]);
+}
+
+static void signed_sqrt_n(float *x, int n) {
+    for (int i = 0; i < n; i++) {
+        float v = x[i];
+        x[i] = (v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f)) * sqrtf(fabsf(v));
+    }
+}
+
 /* tanh-approximation GELU (== ggml_gelu / HF gelu_pytorch_tanh). */
 static void gelu_n(float *x, int n) {
     const float GELU_COEF_A     = 0.044715f;
@@ -599,6 +711,154 @@ static void gelu_n(float *x, int n) {
 static bool op_silu(OpCtx *c)    { return op_unary(c, silu); }
 static bool op_gelu(OpCtx *c)    { return op_unary(c, gelu_n); }
 static bool op_softmax(OpCtx *c) { return op_unary(c, softmax_n); }
+static bool op_sigmoid(OpCtx *c) { return op_unary(c, sigmoid_n); }
+static bool op_signed_sqrt(OpCtx *c) { return op_unary(c, signed_sqrt_n); }
+
+static bool op_broadcast_mul(OpCtx *c) {
+    u32 ng = op_param(c, 0), nv = op_param(c, 1);
+    if (ng == 0 || nv == 0 || c->od != ng * nv) return false;
+    float *gates  = op_src(c, 0);
+    float *values = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *gr = gates  + ((u64)c->base + p) * ng;
+        const float *vr = values + ((u64)c->base + p) * nv;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 g = 0; g < ng; g++)
+            for (u32 d = 0; d < nv; d++)
+                dp[(u64)g * nv + d] = gr[g] * vr[d];
+    }
+    return true;
+}
+
+/* Top-k over a row: output packs [k float values][k u32 indices]. */
+static bool op_topk(OpCtx *c) {
+    u32 k = op_param(c, 0);
+    if (k == 0 || c->od != 2 * k) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || k > sw) return false;
+    float *src = op_src(c, 0);
+    float *vals = smalloc((u64)k * sizeof(float));
+    u32   *ids  = smalloc((u64)k * sizeof(u32));
+    if (!vals || !ids) { sfree(vals); sfree(ids); return false; }
+
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * sw;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 j = 0; j < k; j++) {
+            vals[j] = -INFINITY;
+            ids[j]  = 0;
+        }
+        for (u32 i = 0; i < sw; i++) {
+            float v = sp[i];
+            if (v <= vals[k - 1]) continue;
+            u32 pos = k - 1;
+            while (pos > 0 && v > vals[pos - 1]) {
+                vals[pos] = vals[pos - 1];
+                ids[pos]  = ids[pos - 1];
+                pos--;
+            }
+            vals[pos] = v;
+            ids[pos]  = i;
+        }
+        for (u32 j = 0; j < k; j++) {
+            dp[j] = vals[j];
+            ((u32 *)(dp + k))[j] = ids[j];
+        }
+    }
+    sfree(vals);
+    sfree(ids);
+    return true;
+}
+
+static bool op_gather_rows(OpCtx *c) {
+    u32 ids_per_row = op_param(c, 0), row_dim = op_param(c, 1);
+    if (ids_per_row == 0 || row_dim == 0 ||
+        c->od != ids_per_row * row_dim)
+        return false;
+    u32 ids_stride = node_width(c->node->src[0], c->cfg);
+    if (ids_stride < ids_per_row) ids_stride = ids_per_row;
+    TensorInfo *table = c->node->weights[0];
+    if (!table || table->ndim < 2 || table->dim[1] < (i64)row_dim)
+        return false;
+    u64 n_rows = (u64)table->dim[0];
+    u64 row_stride = (u64)table->dim[1];
+
+    const u32 *ids = (const u32 *)op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const u32 *ip = ids + ((u64)c->base + p) * ids_stride;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 h = 0; h < ids_per_row; h++) {
+            u64 id = ip[h];
+            if (id >= n_rows) return false;
+            tensor_get_f32_batch(table, id * row_stride, row_dim,
+                                 dp + (u64)h * row_dim);
+        }
+    }
+    return true;
+}
+
+static bool op_bmm(OpCtx *c) {
+    u32 m = op_param(c, 0), k = op_param(c, 1), n = op_param(c, 2);
+    bool ta = op_param(c, 3) != 0, tb = op_param(c, 4) != 0;
+    if (m == 0 || k == 0 || n == 0 || c->od != m * n) return false;
+    u32 a_width = m * k, b_width = k * n;
+    float *a = op_src(c, 0);
+    float *b = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *ap = a + ((u64)c->base + p) * a_width;
+        const float *bp = b + ((u64)c->base + p) * b_width;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 i = 0; i < m; i++) {
+            for (u32 j = 0; j < n; j++) {
+                float sum = 0.0f;
+                for (u32 t = 0; t < k; t++) {
+                    float av = ta ? ap[(u64)t * m + i]
+                                  : ap[(u64)i * k + t];
+                    float bv = tb ? bp[(u64)j * k + t]
+                                  : bp[(u64)t * n + j];
+                    sum += av * bv;
+                }
+                dp[(u64)i * n + j] = sum;
+            }
+        }
+    }
+    return true;
+}
+
+static bool op_weighted_sum(OpCtx *c) {
+    u32 ns = op_param(c, 0), od = op_param(c, 1);
+    if (ns == 0 || od == 0 || c->od != od) return false;
+    u32 w_stride = node_width(c->node->src[1], c->cfg);
+    if (w_stride < ns) return false;
+    float *slots = op_src(c, 0);
+    float *weights = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = slots + ((u64)c->base + p) * ns * od;
+        const float *wp = weights + ((u64)c->base + p) * w_stride;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 d = 0; d < od; d++) {
+            float sum = 0.0f;
+            for (u32 s = 0; s < ns; s++)
+                sum += sp[(u64)s * od + d] * wp[s];
+            dp[d] = sum;
+        }
+    }
+    return true;
+}
+
+static bool op_narrow(OpCtx *c) {
+    u32 off = op_param(c, 0), len = op_param(c, 1);
+    if (len == 0 || c->od != len) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || (u64)off + len > sw) return false;
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        memcpy(c->dst + (u64)p * len,
+               src + ((u64)c->base + p) * sw + off,
+               (size_t)len * sizeof(float));
+    }
+    return true;
+}
 
 static bool op_scale(OpCtx *c) {
     u32 bits = op_param(c, 0);
@@ -979,6 +1239,9 @@ static bool op_attn(OpCtx *c) {
     float *qd  = op_src(c, 0);
     float *kd  = op_src(c, 1);
     float *vd  = op_src(c, 2);
+    float *mask = c->node->src[3] ? op_src(c, 3) : NULL;
+    u32 mask_sw = mask ? node_width(c->node->src[3], c->cfg) : 0;
+    if (mask && mask_sw == 0) return false;
     u32 n_head = c->cfg->n_head;
     u32 n_kv   = c->cfg->n_kv_head;
     u32 hd     = c->cfg->head_dim;
@@ -1040,6 +1303,18 @@ static bool op_attn(OpCtx *c) {
                 for (u32 t = 0; t < n_vis; t++)
                     c->scr[t] *= c->scale;
             }
+            if (mask) {
+                const float *mr = mask + (u64)qi * mask_sw;
+                if (mask_sw >= n_keys) {
+                    for (u32 t = 0; t < n_vis; t++)
+                        c->scr[t] += mr[start + t];
+                } else if (mask_sw >= n_vis) {
+                    for (u32 t = 0; t < n_vis; t++)
+                        c->scr[t] += mr[t];
+                } else {
+                    return false;
+                }
+            }
             softmax(c->scr, n_vis);
 
             float *oh = c->dst + (u64)qi * c->q_dim + (u64)h * hd;
@@ -1086,6 +1361,16 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_SCALE:          return op_scale(c);
         case OP_SOFTCAP:        return op_softcap(c);
         case OP_SOFTMAX:        return op_softmax(c);
+        case OP_SIGMOID:        return op_sigmoid(c);
+        case OP_SIGNED_SQRT:    return op_signed_sqrt(c);
+        case OP_RMS_NORM_GROUPS:return op_rms_norm_groups(c);
+        case OP_GROUP_REDUCE:   return op_group_reduce(c);
+        case OP_BROADCAST_MUL:  return op_broadcast_mul(c);
+        case OP_TOPK:           return op_topk(c);
+        case OP_GATHER_ROWS:    return op_gather_rows(c);
+        case OP_BMM:            return op_bmm(c);
+        case OP_WEIGHTED_SUM:   return op_weighted_sum(c);
+        case OP_NARROW:         return op_narrow(c);
         case OP_ROPE_NEOX:      return op_rope_neox(c);
         case OP_ROPE_NORM:      return op_rope_norm(c);
         case OP_SIGMOID_GATE:   return op_sigmoid_gate(c);
