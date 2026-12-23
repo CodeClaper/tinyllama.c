@@ -569,7 +569,40 @@ static void qwen4exp_free(Session *s) {
 
 
 static int qwen4exp_decode(const u8 *raw, int raw_len, char *out, int max_len) {
-    return 0;
+    int w = 0;
+    for (int b = 0; b < raw_len && w < max_len; b++) {
+        unsigned char c = raw[b];
+        if (c >= 0x21 && c <= 0x7E) {
+            out[w++] = (char)c;
+        } else if (c >= 0xC2 && c <= 0xC5 && b + 1 < raw_len) {
+            unsigned char nc = raw[b + 1];
+            int byte = -1;
+            if (nc >= 0x80 && nc <= 0xBF) {
+                if      (c == 0xC2) byte = (int)nc;
+                else if (c == 0xC3) byte = (int)nc + 0x40;
+                else if (c == 0xC4) {
+                    if      (nc <= 0xA0) byte = nc - 0x80;
+                    else if (nc == 0xA1) byte = 0x7F;
+                    else                 byte = nc - 0x22;
+                } else if (c == 0xC5) {
+                    if      (nc == 0x80) byte = 0x9E;
+                    else if (nc == 0x81) byte = 0x9F;
+                    else if (nc == 0x82) byte = 0xA0;
+                    else if (nc == 0x83) byte = 0xAD;
+                }
+            }
+            if (byte >= 0 && byte <= 255) {
+                out[w++] = (char)(unsigned char)byte;
+                b++;
+            } else {
+                out[w++] = (char)c;
+            }
+        } else {
+            out[w++] = (char)c;
+        }
+    }
+    if (w < max_len) out[w] = '\0';
+    return w;
 }
 
 typedef struct {
