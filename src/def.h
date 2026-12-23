@@ -7,7 +7,8 @@
 
 #define MAX_DIMS        8
 #define VOCAB_ID_NONE   ((u32)-1)
-#define DEFAULT_EPS     (1e-6f)
+#define DEFAULT_EPS        (1e-6f)
+#define DEFAULT_ROPE_THETA (10000000.0f)
 #define INT64CONST(x)   (x##L)
 #define UINT64CONST(x)  (x##UL)
 
@@ -133,6 +134,7 @@ typedef struct {
     u64 n_element;
     u64 bytes;
     u64 padded_dim; /* padded last-dimension stride for quantised types */
+    u32 shard;      /* index into Model.shards owning this tensor */
 } TensorInfo;
 
 typedef struct {
@@ -173,6 +175,7 @@ typedef enum {
     ARCH_LLAMA,
     ARCH_QWEN2,
     ARCH_QWEN3,
+    ARCH_QWEN4EXP,
     ARCH_DEEPSEEK,
     ARCH_FALCON,
     ARCH_FALCON_H1,
@@ -215,6 +218,39 @@ typedef enum {
     TENSOR_OUTPUT_HC_BASE,
     TENSOR_OUTPUT_HC_FN,
     TENSOR_OUTPUT_HC_SCALE,
+    TENSOR_PER_LAYER_TOKEN_EMBD,
+    TENSOR_ATTN_QKV_GATE,
+    TENSOR_SSM_BETA_ALPHA,
+    TENSOR_HC_ATTN_NORM,
+    TENSOR_HC_ATTN_DOWN_INJECT,
+    TENSOR_HC_ATTN_UP,
+    TENSOR_HC_FFN_NORM,
+    TENSOR_HC_FFN_DOWN_INJECT,
+    TENSOR_HC_FFN_UP,
+    TENSOR_FFN_GATE_INP,
+    TENSOR_FFN_GATE_INP_SHEXP,
+    TENSOR_FFN_GATE_EXPS,
+    TENSOR_FFN_UP_EXPS,
+    TENSOR_FFN_DOWN_EXPS,
+    TENSOR_FFN_GATE_SHEXP,
+    TENSOR_FFN_UP_SHEXP,
+    TENSOR_FFN_DOWN_SHEXP,
+    TENSOR_INDEXER_Q_PROJ,
+    TENSOR_INDEXER_K_PROJ,
+    TENSOR_INDEXER_Q_NORM,
+    TENSOR_INDEXER_K_NORM,
+    TENSOR_PLE_KEY,
+    TENSOR_PLE_VALUE,
+    TENSOR_PLE_CONV1D,
+    TENSOR_PLE_NORM_KEY,
+    TENSOR_PLE_NORM_QUERY,
+    TENSOR_PLE_NORM_CONV,
+    TENSOR_NEXTN_EH_PROJ,
+    TENSOR_NEXTN_ENORM,
+    TENSOR_NEXTN_HNORM,
+    TENSOR_NEXTN_HC_HEAD_DOWN,
+    TENSOR_NEXTN_HC_HEAD_NORM,
+    TENSOR_NEXTN_HC_HEAD_UP,
     TENSOR_COUNT,
 } TensorRole;
 
@@ -232,6 +268,14 @@ typedef struct {
     int fd;
     u64 size;
     u8  *map;
+} ModelShard;
+
+typedef struct {
+    int fd;
+    u64 size;
+    u8  *map;
+    ModelShard *shards;
+    u64 n_shard;
     u32 version;
     u64 n_kv;
     u64 n_tensor;
@@ -387,6 +431,9 @@ typedef struct {
     int    (*decode)            (const u8 *raw, int raw_len, char *out, int max_len);
     /* Builds the static graph at ctx_size capacity (see graph_build). */
     Graph* (*graph_build)       (Session *s, u32 n_tokens);
+    /* Host-side PLE n-gram row ids for one batch chunk (optional).
+     * `dst` is [n][stride] u32; returns false on bad metadata. */
+    bool   (*ple_ids)            (Session *s, u32 *dst, u32 pos, u32 n, u32 stride);
     /* Chat prompt formatting.  chat_prompt lays out the first turn
      * (system + user + assistant header); chat_continuation appends a
      * user→assistant round after a previous reply.  Either may be NULL,
@@ -450,6 +497,7 @@ struct Session {
 
 typedef enum {
     OP_INPUT,           /* leaf: caller-seeded value, produced externally */
+    OP_PLE_IDS,         /* leaf: host-seeded n-gram row ids [n][stride]   */
     OP_ADD,             /* out = a + b                 (element-wise)     */
     OP_MUL,             /* out = a * b                 (element-wise)     */
     OP_MATMUL,          /* out = W @ x                 (mat-vec)          */
@@ -467,7 +515,9 @@ typedef enum {
     OP_EMBED,           /* out = token_embd[token]                        */
     OP_BIAS,            /* out = x + bias      (per-row over weight)      */
     OP_ATTN,            /* out = attn(q, k, v) (causal multi-head, GQA)   */
+    OP_QSA_ATTN,        /* sparse QSA attention via cached indexer blocks */
     OP_SSM_CONV,        /* depthwise causal conv1d (Gated DeltaNet)       */
+    OP_SSM_CONV_PLE,/* depthwise causal conv1d with dilation (PLE)    */
     OP_SSM_DELTA,       /* gated delta recurrence (Gated DeltaNet)       */
     OP_MAMBA2_CONV,     /* Mamba2 conv over the xBC slice of ssm_in      */
     OP_MAMBA2_SCAN,     /* Mamba2 selective scan + D + z gate            */
@@ -480,7 +530,21 @@ typedef enum {
     OP_MIX,             /* softmax mix over a bank of residual states     */
     OP_CTRL,            /* gated low-rank loop message controller         */
     OP_MOE,             /* sigmoid-routed SiTU mixture-of-experts         */
+    OP_MOE_SWIGLU,      /* softmax top-k SwiGLU mixture-of-experts        */
     OP_SIGMOID_MUL,     /* out = a * sigmoid(b), element-wise             */
+
+    /* Generic atomic tensor primitives (architecture-neutral). */
+    OP_RMS_NORM_GROUPS, /* grouped RMSNorm with optional per-element gamma */
+    OP_GROUP_REDUCE,    /* sum/mean within or across groups               */
+    OP_SIGMOID,         /* out = sigmoid(x)                               */
+    OP_SIGNED_SQRT,     /* out = sign(x) * sqrt(|x|)                      */
+    OP_BROADCAST_MUL,   /* outer/broadcast product [G] x [D] -> [G*D]     */
+    OP_TOPK,            /* top-k scores -> packed values + u32 indices    */
+    OP_GATHER_ROWS,     /* gather table rows by u32 indices               */
+    OP_BMM,             /* activation x activation batched matmul         */
+    OP_WEIGHTED_SUM,    /* weighted reduction over slot dimension         */
+    OP_NARROW,          /* narrow a row tensor (byte/column slice)        */
+
     OP_H2D,             /* copy a host activation slot to the device      */
     OP_D2H,             /* copy a device activation slot to the host      */
 } GraphOp;

@@ -49,6 +49,7 @@ void  graph_state_free(void *ptr, BackendType backend);
 void  graph_state_zero(void *ptr, size_t bytes, BackendType backend);
 
 GraphNode *graph_input(Graph *g, u32 n_tokens);
+GraphNode *graph_ple_ids(Graph *g, u32 n_tokens, u32 n_heads);
 
 /* Generic building blocks added for the Inkling-2 family.  They are
  * deliberately architecture-neutral so other models can reuse them. */
@@ -74,7 +75,32 @@ GraphNode *graph_moe(Graph *g, GraphNode *cur,
                      TensorInfo *down, TensorInfo *exp_bias,
                      TensorInfo *gate_scale, TensorInfo *down_scale,
                      u32 n_exp, u32 n_used, u32 n_ff);
+GraphNode *graph_moe_swiglu(Graph *g, GraphNode *cur,
+                            TensorInfo *gate_inp,
+                            TensorInfo *gate_exps, TensorInfo *up_exps,
+                            TensorInfo *down_exps,
+                            u32 n_exp, u32 n_used, u32 n_ff);
 GraphNode *graph_sigmoid_mul(Graph *g, GraphNode *a, GraphNode *gate);
+
+/* Generic atomic tensor primitives used by newer architectures. */
+GraphNode *graph_rms_norm_groups(Graph *g, GraphNode *src, TensorInfo *weight,
+                                 u32 n_groups, u32 group_size);
+GraphNode *graph_group_reduce(Graph *g, GraphNode *src, u32 n_groups,
+                              u32 group_size, u32 mode, u32 axis);
+GraphNode *graph_sigmoid(Graph *g, GraphNode *src);
+GraphNode *graph_signed_sqrt(Graph *g, GraphNode *src);
+GraphNode *graph_broadcast_mul(Graph *g, GraphNode *gates, GraphNode *values,
+                               u32 n_gates, u32 n_values);
+GraphNode *graph_topk(Graph *g, GraphNode *src, u32 k);
+GraphNode *graph_gather_rows(Graph *g, GraphNode *ids, TensorInfo *table,
+                             u32 ids_per_row, u32 row_dim);
+GraphNode *graph_bmm(Graph *g, GraphNode *a, GraphNode *b,
+                     u32 m, u32 k, u32 n, bool trans_a, bool trans_b);
+GraphNode *graph_weighted_sum(Graph *g, GraphNode *slots,
+                              GraphNode *weights, u32 n_slots, u32 out_dim);
+GraphNode *graph_narrow(Graph *g, GraphNode *src, u32 offset, u32 length);
+GraphNode *graph_attn_mask(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v,
+                           GraphNode *mask, u32 layer, u32 window);
 
 /* Explicit boundary copy used by architectures that bank checkpoints
  * across an offload split. */
@@ -94,6 +120,8 @@ GraphNode *graph_softcap(Graph *g, GraphNode *src, float cap);
 GraphNode *graph_bias(Graph *g, GraphNode *src, TensorInfo *bias);
 GraphNode *graph_sigmoid_gate(Graph *g, GraphNode *a, GraphNode *gate, u32 n_heads, u32 head_dim);
 GraphNode *graph_ssm_conv(Graph *g, GraphNode *src, TensorInfo *weight, u32 state, u32 kernel);
+GraphNode *graph_ssm_conv_ple(Graph *g, GraphNode *src, TensorInfo *weight,
+                                  u32 state, u32 kernel, u32 dilation);
 GraphNode *graph_ssm_delta(Graph *g, const GraphSsmDelta *args);
 GraphNode *graph_mamba2_conv(Graph *g, GraphNode *src, TensorInfo *weight,
                              TensorInfo *bias, u32 state, u32 kernel,
@@ -105,6 +133,14 @@ GraphNode *graph_mamba2_scan(Graph *g, GraphNode *conv, GraphNode *proj,
                              u32 state, u32 n_head, u32 head_dim,
                              u32 d_state, u32 n_group, u32 d_inner);
 GraphNode *graph_attn(Graph *g, GraphNode *q, GraphNode *k, GraphNode *v, u32 layer, u32 window);
+GraphNode *graph_qsa_attn(Graph *g,
+                          GraphNode *q, GraphNode *k, GraphNode *v,
+                          GraphNode *idx_q, GraphNode *idx_k_raw,
+                          TensorInfo *idx_k_norm,
+                          u32 layer, u32 ratio, u32 top_k,
+                          u32 idx_n_head, u32 idx_dim,
+                          u32 k_cache_state, u32 pool_cache_state,
+                          float rope_theta, u32 rope_dim);
 u32 graph_state(Graph *g, void *ptr, size_t bytes, BackendType backend);
 
 /* Generic checkpointing of every buffer registered with graph_state(). */

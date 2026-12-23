@@ -24,7 +24,10 @@
 
 extern "C" {
 #include "../../model/model.h"
+#include "../../core.h"
+#include "../../mm.h"
 #include "../../slog.h"
+#include "../cpu/cpu_op.h"
 }
 
 /* ================================================================
@@ -45,6 +48,50 @@ static inline float *op_src(const OpCtx *c, int k) {
 }
 static inline u32 op_param(const OpCtx *c, int k) {
     return c->node->params[k];
+}
+
+/* Output width of a node, mirroring graph.c node_out_dim() for the
+ * generic atomic ops. */
+static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
+    if (!n) return 0;
+    switch (n->op) {
+        case OP_INPUT:            return 0;
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
+        case OP_MATMUL:
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
+        case OP_EMBED:            return cfg->n_embd;
+        case OP_RMS_NORM:         return n->weights[0]
+                                         ? (u32)n->weights[0]->n_element : 0;
+        case OP_RMS_NORM_HEADS:   return n->params[0] * n->params[3];
+        case OP_SIGMOID_GATE:     return n->params[0] * n->params[1];
+        case OP_SSM_DELTA:        return n->params[1] * n->params[3];
+        case OP_MAMBA2_CONV:
+            return n->params[2] + 2 * n->params[3] * n->params[4];
+        case OP_MAMBA2_SCAN:      return n->params[5];
+        case OP_ATTN:
+        case OP_QSA_ATTN:
+        case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
+        case OP_MOE:
+        case OP_MOE_SWIGLU:
+        case OP_MIX:
+        case OP_CTRL:             return cfg->n_embd;
+        case OP_CONCAT:           return n->params[0] + n->params[1];
+        case OP_SHORT_CONV:       return n->params[2];
+        case OP_RMS_NORM_GROUPS:  return n->params[0] * n->params[1];
+        case OP_GROUP_REDUCE:     return n->params[3] ? n->params[1]
+                                                     : n->params[0];
+        case OP_BROADCAST_MUL:    return n->params[0] * n->params[1];
+        case OP_TOPK:             return 2 * n->params[0];
+        case OP_GATHER_ROWS:      return n->params[0] * n->params[1];
+        case OP_BMM:              return n->params[0] * n->params[2];
+        case OP_WEIGHTED_SUM:     return n->params[1];
+        case OP_NARROW:           return n->params[1];
+        default:
+            return n->src[0] ? node_width(n->src[0], cfg) : 0;
+    }
 }
 
 __device__ static inline float op_neg_inf(void) {
@@ -456,6 +503,84 @@ __global__ void k_ssm_conv_state(const float *__restrict__ src,
     }
 }
 
+/* Dilated depthwise causal conv1d: state holds (ck-1)*dil raw rows,
+ * oldest first.  Tap k reads lag (ck-1-k)*dil. */
+__global__ void k_ssm_conv_ple(const float *__restrict__ src,
+                                   float *__restrict__ dst,
+                                   const float *__restrict__ cw,
+                                   float *__restrict__ state,
+                                   u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    const u32 hist = (ck - 1) * dil;
+    for (u32 p = 0; p < r; p++) {
+        const float *sp = src + ((u64)base + p) * od;
+        float *dp       = dst + (u64)p * od;
+        for (u32 c = threadIdx.x; c < od; c += blockDim.x) {
+            float sum = 0.0f;
+            for (u32 k = 0; k < ck; k++) {
+                float x = (k == ck - 1) ? sp[c]
+                                        : state[(u64)k * dil * od + c];
+                sum += x * cw[(u64)c * ck + k];
+            }
+            dp[c] = sum;
+        }
+        __syncthreads();
+        for (u32 s = 0; s + 1 < hist; s++) {
+            for (u32 c = threadIdx.x; c < od; c += blockDim.x)
+                state[(u64)s * od + c] = state[(u64)(s + 1) * od + c];
+            __syncthreads();
+        }
+        if (hist > 0) {
+            u32 tail = (hist - 1) * od;
+            for (u32 c = threadIdx.x; c < od; c += blockDim.x)
+                state[(u64)tail + c] = sp[c];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_ssm_conv_ple_batch(const float *__restrict__ src,
+                                         float *__restrict__ dst,
+                                         const float *__restrict__ cw,
+                                         const float *__restrict__ state,
+                                         u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 total = (u64)r * od;
+    if (idx >= total) return;
+    u32 p = (u32)(idx / od);
+    u32 c = (u32)(idx - (u64)p * od);
+    const u32 hist = (ck - 1) * dil;
+
+    float sum = 0.0f;
+    for (u32 k = 0; k < ck; k++) {
+        i64 ci = (i64)p + (i64)k * dil;
+        float x;
+        if (ci >= (i64)hist) {
+            u32 sp = (u32)(ci - (i64)hist);
+            x = src[((u64)base + sp) * od + c];
+        } else {
+            x = state[(u64)ci * od + c];
+        }
+        sum += x * cw[(u64)c * ck + k];
+    }
+    dst[(u64)p * od + c] = sum;
+}
+
+__global__ void k_ssm_conv_ple_state(const float *__restrict__ src,
+                                         float *__restrict__ state,
+                                         u32 od, u32 ck, u32 dil, u32 r, u32 base) {
+    u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= od) return;
+    const u32 hist = (ck - 1) * dil;
+    for (u32 s = 0; s < hist; s++) {
+        if (r + s >= hist) {
+            u32 sp = r + s - hist;
+            state[(u64)s * od + c] = src[((u64)base + sp) * od + c];
+        } else {
+            state[(u64)s * od + c] = state[(u64)(r + s) * od + c];
+        }
+    }
+}
+
 /* ---- OP_SSM_DELTA ----------------------------------------------
  * One block per value head, launched once per batch row (the state
  * advances sequentially).  Each block:
@@ -647,7 +772,8 @@ __global__ void k_kv_write(float *__restrict__ ck, float *__restrict__ cv,
 __global__ void k_attn(const float *__restrict__ qd, const float *__restrict__ ck,
                        const float *__restrict__ cv, float *__restrict__ dst,
                        u32 gqa, u32 hd, u32 khd, u32 q_dim, u64 hs,
-                       u32 pos, float scale, u32 win) {
+                       u32 pos, float scale, u32 win,
+                       const float *__restrict__ mask, u32 mask_sw) {
     extern __shared__ float sm[];   /* acc[khd] | red[32] | p[T] | m | l */
     float *acc = sm, *red = sm + khd, *p = red + 32;
     float *msm = p + blockDim.x, *lsm = msm + 1;
@@ -660,6 +786,7 @@ __global__ void k_attn(const float *__restrict__ qd, const float *__restrict__ c
     const u32 n_vis = n_keys - start;
     const float *Kb = ck + (u64)(h / gqa) * hs + (u64)start * khd;
     const float *Vb = cv + (u64)(h / gqa) * hs + (u64)start * khd;
+    const float *mr = mask ? mask + (u64)qi * mask_sw : NULL;
 
     for (u32 d = tid; d < khd; d += blockDim.x) acc[d] = 0.0f;
     if (tid == 0) { *msm = op_neg_inf(); *lsm = 0.0f; }
@@ -673,6 +800,11 @@ __global__ void k_attn(const float *__restrict__ qd, const float *__restrict__ c
             float dot = 0.0f;
             for (u32 d = 0; d < khd; d++) dot += qh[d] * kt[d];
             s = dot * scale;
+            if (mr) {
+                u32 mi = (mask_sw >= n_keys) ? (start + t0 + (u32)tid)
+                                             : (t0 + (u32)tid);
+                s += mr[mi];
+            }
         }
         float tmax = block_max(s, red, tid, blockDim.x);
         float new_m = fmaxf(*msm, tmax);
@@ -691,6 +823,164 @@ __global__ void k_attn(const float *__restrict__ qd, const float *__restrict__ c
     float l = *lsm;
     for (u32 d = tid; d < khd; d += blockDim.x)
         dst[(u64)qi * q_dim + (u64)h * hd + d] = acc[d] / l;
+}
+
+/* ---- Generic atomic primitives --------------------------------- */
+
+__global__ void k_rms_norm_groups(const float *__restrict__ src,
+                                  float *__restrict__ dst,
+                                  const float *__restrict__ w,
+                                  u32 gs, u32 od, u32 base, float eps) {
+    __shared__ float red[32];
+    const u32 g = blockIdx.x, p = blockIdx.y;
+    const float *sp = src + ((u64)base + p) * od + (u64)g * gs;
+    float *dp       = dst + (u64)p * od + (u64)g * gs;
+    float ss = 0.0f;
+    for (u32 i = threadIdx.x; i < gs; i += blockDim.x) ss += sp[i] * sp[i];
+    ss = block_sum(ss, red, threadIdx.x, blockDim.x);
+    float scale = 1.0f / sqrtf(ss / (float)gs + eps);
+    for (u32 i = threadIdx.x; i < gs; i += blockDim.x)
+        dp[i] = sp[i] * scale * (w ? w[(u64)g * gs + i] : 1.0f);
+}
+
+__global__ void k_group_reduce(const float *__restrict__ src,
+                               float *__restrict__ dst,
+                               u32 ng, u32 gs, u32 mode, u32 axis,
+                               u32 od, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p = (u32)(idx / od), j = (u32)(idx % od);
+        const float *sp = src + ((u64)base + p) * (u64)ng * gs;
+        float sum = 0.0f;
+        if (axis == 0) {
+            for (u32 i = 0; i < gs; i++)
+                sum += sp[(u64)j * gs + i];
+            dst[idx] = mode ? sum / (float)gs : sum;
+        } else {
+            for (u32 g = 0; g < ng; g++)
+                sum += sp[(u64)g * gs + j];
+            dst[idx] = mode ? sum / (float)ng : sum;
+        }
+    }
+}
+
+__global__ void k_sigmoid(const float *__restrict__ src,
+                          float *__restrict__ dst,
+                          u32 od, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p = (u32)(idx / od), j = (u32)(idx % od);
+        float v = src[((u64)base + p) * od + j];
+        dst[idx] = 1.0f / (1.0f + expf(-v));
+    }
+}
+
+__global__ void k_signed_sqrt(const float *__restrict__ src,
+                              float *__restrict__ dst,
+                              u32 od, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p = (u32)(idx / od), j = (u32)(idx % od);
+        float v = src[((u64)base + p) * od + j];
+        dst[idx] = (v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f)) * sqrtf(fabsf(v));
+    }
+}
+
+__global__ void k_broadcast_mul(const float *__restrict__ gates,
+                                const float *__restrict__ values,
+                                float *__restrict__ dst,
+                                u32 ng, u32 nv, u32 od, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p   = (u32)(idx / od), rem = (u32)(idx % od);
+        u32 g   = rem / nv, d = rem % nv;
+        dst[idx] = gates[((u64)base + p) * ng + g] *
+                   values[((u64)base + p) * nv + d];
+    }
+}
+
+__global__ void k_bmm(const float *__restrict__ a, const float *__restrict__ b,
+                      float *__restrict__ dst,
+                      u32 m, u32 k, u32 n, u32 ta, u32 tb,
+                      u32 od, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p   = (u32)(idx / od), rem = (u32)(idx % od);
+        u32 i   = rem / n, j = rem % n;
+        const float *ap = a + ((u64)base + p) * m * k;
+        const float *bp = b + ((u64)base + p) * k * n;
+        float sum = 0.0f;
+        for (u32 t = 0; t < k; t++) {
+            float av = ta ? ap[(u64)t * m + i] : ap[(u64)i * k + t];
+            float bv = tb ? bp[(u64)j * k + t] : bp[(u64)t * n + j];
+            sum += av * bv;
+        }
+        dst[idx] = sum;
+    }
+}
+
+__global__ void k_weighted_sum(const float *__restrict__ slots,
+                               const float *__restrict__ weights,
+                               float *__restrict__ dst,
+                               u32 ns, u32 od, u32 w_stride, u32 base,
+                               u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p = (u32)(idx / od), d = (u32)(idx % od);
+        const float *sp = slots + ((u64)base + p) * ns * od;
+        const float *wp = weights + ((u64)base + p) * w_stride;
+        float sum = 0.0f;
+        for (u32 s = 0; s < ns; s++)
+            sum += sp[(u64)s * od + d] * wp[s];
+        dst[idx] = sum;
+    }
+}
+
+__global__ void k_narrow(const float *__restrict__ src,
+                         float *__restrict__ dst,
+                         u32 sw, u32 off, u32 len, u32 base, u64 total) {
+    u64 idx     = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    u64 gstride = (u64)gridDim.x * blockDim.x;
+    for (; idx < total; idx += gstride) {
+        u32 p = (u32)(idx / len), j = (u32)(idx % len);
+        dst[idx] = src[((u64)base + p) * sw + off + j];
+    }
+}
+
+/* Top-k over one row: output packs [k float values][k u32 indices]. */
+__global__ void k_topk(const float *__restrict__ src, float *__restrict__ dst,
+                       u32 sw, u32 k, u32 base) {
+    if (threadIdx.x != 0) return;
+    extern __shared__ float sm[];
+    float *vals = sm;
+    u32   *ids  = (u32 *)(sm + k);
+    const u32 p = blockIdx.x;
+    const float *sp = src + ((u64)base + p) * sw;
+    float *dp = dst + (u64)p * (2 * k);
+
+    for (u32 j = 0; j < k; j++) { vals[j] = op_neg_inf(); ids[j] = 0; }
+    for (u32 i = 0; i < sw; i++) {
+        float v = sp[i];
+        if (v <= vals[k - 1]) continue;
+        u32 pos = k - 1;
+        while (pos > 0 && v > vals[pos - 1]) {
+            vals[pos] = vals[pos - 1];
+            ids[pos]  = ids[pos - 1];
+            pos--;
+        }
+        vals[pos] = v;
+        ids[pos]  = i;
+    }
+    for (u32 j = 0; j < k; j++) {
+        dp[j] = vals[j];
+        ((u32 *)(dp + k))[j] = ids[j];
+    }
 }
 
 /* ================================================================
@@ -737,6 +1027,11 @@ static bool gpu_op_rms_norm_heads(OpCtx *c) {
 static bool gpu_op_matmul(OpCtx *c) {
     TensorInfo *w = c->node->weights[0];
     bool tr       = (c->node->op == OP_MATMUL_T);
+    if (w->ndim == 1) {
+        u64 cols = (u64)w->dim[0];
+        const float *x = op_src(c, 0) + (u64)c->base * cols;
+        return gpu_matmul_dev(w, x, c->dst, c->r, 1, cols, false) == 0;
+    }
     u64 rows      = tr ? w->dim[1] : w->dim[0];
     u64 cols      = tr ? w->dim[0] : w->dim[1];
     const float *x = op_src(c, 0) + (u64)c->base * cols;
@@ -803,6 +1098,207 @@ static bool gpu_op_softmax(OpCtx *c) {
     return true;
 }
 
+static bool gpu_op_rms_norm_groups(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || c->od != (u32)n) return false;
+    TensorInfo *tw = c->node->weights[0];
+    const float *w = NULL;
+    if (tw) {
+        if (tw->n_element < n) return false;
+        w = gpu_op_weight_f32(tw);
+        if (!w) return false;
+    }
+    dim3 grid(ng, c->r);
+    k_rms_norm_groups<<<grid, GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, w, gs, c->od, c->base, DEFAULT_EPS);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_group_reduce(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u32 mode = op_param(c, 2), axis = op_param(c, 3);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || (mode != 0 && mode != 1) || (axis != 0 && axis != 1))
+        return false;
+    if ((axis == 0 && c->od != ng) || (axis == 1 && c->od != gs))
+        return false;
+    u64 total = (u64)c->r * c->od;
+    k_group_reduce<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, ng, gs, mode, axis, c->od, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_sigmoid(OpCtx *c) {
+    u64 total = (u64)c->r * c->od;
+    k_sigmoid<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, c->od, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_signed_sqrt(OpCtx *c) {
+    u64 total = (u64)c->r * c->od;
+    k_signed_sqrt<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, c->od, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_broadcast_mul(OpCtx *c) {
+    u32 ng = op_param(c, 0), nv = op_param(c, 1);
+    if (ng == 0 || nv == 0 || c->od != ng * nv) return false;
+    u64 total = (u64)c->r * c->od;
+    k_broadcast_mul<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), op_src(c, 1), c->dst, ng, nv, c->od, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_bmm(OpCtx *c) {
+    u32 m = op_param(c, 0), k = op_param(c, 1), n = op_param(c, 2);
+    u32 ta = op_param(c, 3), tb = op_param(c, 4);
+    if (m == 0 || k == 0 || n == 0 || c->od != m * n) return false;
+    u64 total = (u64)c->r * c->od;
+    k_bmm<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), op_src(c, 1), c->dst, m, k, n, ta, tb,
+        c->od, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_weighted_sum(OpCtx *c) {
+    u32 ns = op_param(c, 0), od = op_param(c, 1);
+    if (ns == 0 || od == 0 || c->od != od) return false;
+    u32 w_stride = node_width(c->node->src[1], c->cfg);
+    if (w_stride < ns) return false;
+    u64 total = (u64)c->r * c->od;
+    k_weighted_sum<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), op_src(c, 1), c->dst, ns, od, w_stride,
+        c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_narrow(OpCtx *c) {
+    u32 off = op_param(c, 0), len = op_param(c, 1);
+    if (len == 0 || c->od != len) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || (u64)off + len > sw) return false;
+    u64 total = (u64)c->r * len;
+    k_narrow<<<op_block_count(total), GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, sw, off, len, c->base, total);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_topk(OpCtx *c) {
+    u32 k = op_param(c, 0);
+    if (k == 0 || c->od != 2 * k) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || k > sw) return false;
+    size_t shmem = (size_t)k * (sizeof(float) + sizeof(u32));
+    if (shmem > 48 * 1024) return false;
+    k_topk<<<c->r, 1, shmem>>>(op_src(c, 0), c->dst, sw, k, c->base);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_gather_rows(OpCtx *c) {
+    u32 ids_per_row = op_param(c, 0), row_dim = op_param(c, 1);
+    if (ids_per_row == 0 || row_dim == 0 ||
+        c->od != ids_per_row * row_dim)
+        return false;
+    u32 ids_stride = node_width(c->node->src[0], c->cfg);
+    if (ids_stride < ids_per_row) ids_stride = ids_per_row;
+    TensorInfo *table = c->node->weights[0];
+    if (!table || table->ndim < 2) return false;
+
+    /* Large gather tables (Qwen4-Exp PLE n-gram embeddings, tens of GB)
+     * must stay in host mmap space; gather rows on the host and copy only
+     * the resulting rows to the device. */
+    if (table->bytes > ((u64)512 << 20)) {
+        bool row_major = (table->dim[1] == (i64)row_dim);
+        bool col_major = !row_major && (table->dim[0] == (i64)row_dim);
+        if (!row_major && !col_major) return false;
+        u64 n_rows = row_major ? (u64)table->dim[0] : (u64)table->dim[1];
+        u64 row_stride = (u64)table->dim[1];
+        u32 nbuf = c->r * ids_stride;
+        u32 *ids_h = (u32 *)smalloc((u64)nbuf * sizeof(u32));
+        float *out_h = (float *)smalloc((u64)c->r * c->od * sizeof(float));
+        bool ok = false;
+        const u32 *ids_dev = (const u32 *)op_src(c, 0) +
+                             (u64)c->base * ids_stride;
+        if (!ids_h || !out_h) goto host_done;
+        if (cudaMemcpy(ids_h, ids_dev,
+                       (size_t)nbuf * sizeof(u32), cudaMemcpyDeviceToHost)
+            != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto host_done;
+        }
+        for (u32 p = 0; p < c->r; p++) {
+            const u32 *ip = ids_h + (u64)p * ids_stride;
+            float *dp = out_h + (u64)p * c->od;
+            for (u32 h = 0; h < ids_per_row; h++) {
+                u64 id = ip[h];
+                if (id >= n_rows) goto host_done;
+                float *hp = dp + (u64)h * row_dim;
+                if (row_major) {
+                    tensor_get_f32_batch(table, id * row_stride, row_dim, hp);
+                } else {
+                    for (u64 d = 0; d < row_dim; d++)
+                        hp[d] = tensor_get_f32(table, id + d * row_stride);
+                }
+            }
+        }
+        if (cudaMemcpy(c->dst, out_h, (size_t)c->r * c->od * sizeof(float),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto host_done;
+        }
+        ok = true;
+    host_done:
+        sfree(ids_h);
+        sfree(out_h);
+        return ok;
+    }
+
+    u8 *raw = gpu_weight_dev(table);
+    if (!raw) return false;
+
+    u64 base_mul, stride;
+    if (table->dim[1] == (i64)row_dim) {
+        base_mul = row_dim;
+        stride   = 1;
+    } else if (table->dim[0] == (i64)row_dim) {
+        base_mul = 1;
+        stride   = (u64)table->dim[1];
+    } else {
+        return false;
+    }
+
+    const u32 *ids = (const u32 *)op_src(c, 0);
+    if (ids_stride == ids_per_row) {
+        u64 total_ids = (u64)c->r * ids_per_row;
+        if (total_ids > UINT32_MAX) return false;
+        if (gpu_dequant_gather_dev(table->type, raw,
+                ids + (u64)c->base * ids_per_row, (u32)total_ids,
+                row_dim, base_mul, stride, c->dst) != 0)
+            return false;
+    } else {
+        for (u32 p = 0; p < c->r; p++) {
+            if (gpu_dequant_gather_dev(table->type, raw,
+                    ids + ((u64)c->base + p) * ids_stride, ids_per_row,
+                    row_dim, base_mul, stride,
+                    c->dst + (u64)p * ids_per_row * row_dim) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool gpu_op_rope_neox(OpCtx *c) {
     u32 bits = op_param(c, 0);
     float theta;
@@ -863,6 +1359,30 @@ static bool gpu_op_ssm_conv(OpCtx *c) {
     }
     k_ssm_conv<<<1, GPU_OP_THREADS>>>(op_src(c, 0), c->dst, cw, state,
                                       c->od, ck, c->r, c->base);
+    CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool gpu_op_ssm_conv_ple(OpCtx *c) {
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    float *state = (float *)c->g->state[st];
+    const float *cw = gpu_op_weight_f32(c->node->weights[0]);
+    if (!state || !cw) return false;
+    if (c->r > 1) {
+        u64 total = (u64)c->r * c->od;
+        u32 blocks = (u32)((total + GPU_OP_THREADS - 1) / GPU_OP_THREADS);
+        k_ssm_conv_ple_batch<<<blocks, GPU_OP_THREADS>>>(
+            op_src(c, 0), c->dst, cw, state, c->od, ck, dil, c->r, c->base);
+        CHECK(cudaGetLastError());
+        u32 sblocks = (c->od + GPU_OP_THREADS - 1) / GPU_OP_THREADS;
+        k_ssm_conv_ple_state<<<sblocks, GPU_OP_THREADS>>>(
+            op_src(c, 0), state, c->od, ck, dil, c->r, c->base);
+        CHECK(cudaGetLastError());
+        return true;
+    }
+    k_ssm_conv_ple<<<1, GPU_OP_THREADS>>>(
+        op_src(c, 0), c->dst, cw, state, c->od, ck, dil, c->r, c->base);
     CHECK(cudaGetLastError());
     return true;
 }
@@ -937,6 +1457,13 @@ static bool gpu_op_attn(OpCtx *c) {
     float *qd  = op_src(c, 0);
     float *kd  = op_src(c, 1);
     float *vd  = op_src(c, 2);
+    const float *mask = c->node->src[3] ? op_src(c, 3) : NULL;
+    u32 mask_sw = mask ? node_width(c->node->src[3], c->cfg) : 0;
+    if (mask) {
+        u64 max_keys = (u64)c->pos + c->n;
+        u32 max_vis = (win && max_keys > win) ? win : (u32)max_keys;
+        if (mask_sw < max_vis) return false;
+    }
     u32 n_head = c->cfg->n_head;
     u32 n_kv   = c->cfg->n_kv_head;
     u32 khd    = c->cfg->kv_head_dim;
@@ -956,7 +1483,8 @@ static bool gpu_op_attn(OpCtx *c) {
     size_t shmem = ((size_t)khd + 32 + GPU_OP_THREADS + 2) * sizeof(float);
     k_attn<<<grid, GPU_OP_THREADS, shmem>>>(
         qd, akc->k, akc->v, c->dst,
-        gqa, c->cfg->head_dim, khd, c->q_dim, hs, c->pos, c->scale, win);
+        gqa, c->cfg->head_dim, khd, c->q_dim, hs, c->pos, c->scale, win,
+        mask, mask_sw);
     CHECK(cudaGetLastError());
     (void)c->scr;
     return true;
@@ -1027,6 +1555,163 @@ fail:
  * Dispatch — the GPU twin of graph.c's op_table
  * ================================================================ */
 
+static bool gpu_op_qsa_attn(OpCtx *c) {
+    if (!c || !c->g || !c->g->plan || !c->g->plan->cache ||
+        !c->g->plan->cache->std || !c->cfg || c->g->state == NULL)
+        return false;
+
+    Graph *g = c->g;
+    u32 k_st = op_param(c, 5), p_st = op_param(c, 6);
+    u32 layer = op_param(c, 0);
+    if (k_st >= g->n_state || p_st >= g->n_state) return false;
+
+    size_t out_sz = (size_t)c->r * c->od * sizeof(float);
+    void *hs[2 * GRAPH_NODE_MAX_SRC] = { NULL };
+    float *hd = NULL;
+    void **st_arr = NULL;
+    void *ks_h = NULL, *ps_h = NULL, *kh_h = NULL, *vh_h = NULL;
+    AttnKvCache *std_copy = NULL;
+    GraphNode local = *c->node;
+    GraphNode srccopy[GRAPH_NODE_MAX_SRC];
+    GraphNode srccopy2[GRAPH_NODE_MAX_SRC];
+    GraphPlan lp;
+    KvCache lkc;
+    AttnKvCache *oakc = NULL;
+    u32 khd;
+    size_t kv_sz = 0;
+    size_t k_st_sz = 0, p_st_sz = 0;
+    Graph lg;
+    OpCtx hc;
+    bool ok = false;
+
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src[k];
+        if (!s) { local.src[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (!bytes) goto done;
+        hs[k] = malloc(bytes);
+        if (!hs[k]) goto done;
+        if (cudaMemcpy(hs[k], s->data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+        srccopy[k] = *s;
+        srccopy[k].data = hs[k];
+        local.src[k] = &srccopy[k];
+    }
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src2[k];
+        if (!s) { local.src2[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (!bytes) goto done;
+        hs[GRAPH_NODE_MAX_SRC + k] = malloc(bytes);
+        if (!hs[GRAPH_NODE_MAX_SRC + k]) goto done;
+        if (cudaMemcpy(hs[GRAPH_NODE_MAX_SRC + k], s->data, bytes,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+        srccopy2[k] = *s;
+        srccopy2[k].data = hs[GRAPH_NODE_MAX_SRC + k];
+        local.src2[k] = &srccopy2[k];
+    }
+
+    k_st_sz = g->state_size[k_st];
+    p_st_sz = g->state_size[p_st];
+    ks_h = malloc(k_st_sz ? k_st_sz : 1);
+    ps_h = malloc(p_st_sz ? p_st_sz : 1);
+    st_arr = (void **)malloc((size_t)g->n_state * sizeof(void *));
+    if (!ks_h || !ps_h || !st_arr) goto done;
+    if (g->state_backend[k_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(ks_h, g->state[k_st], k_st_sz, cudaMemcpyDeviceToHost)
+            != cudaSuccess) { (void)cudaGetLastError(); goto done; }
+    } else {
+        memcpy(ks_h, g->state[k_st], k_st_sz);
+    }
+    if (g->state_backend[p_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(ps_h, g->state[p_st], p_st_sz, cudaMemcpyDeviceToHost)
+            != cudaSuccess) { (void)cudaGetLastError(); goto done; }
+    } else {
+        memcpy(ps_h, g->state[p_st], p_st_sz);
+    }
+    memcpy(st_arr, g->state, (size_t)g->n_state * sizeof(void *));
+    st_arr[k_st] = ks_h;
+    st_arr[p_st] = ps_h;
+
+    lp = *g->plan;
+    lkc = *lp.cache;
+    oakc = &lp.cache->std[layer];
+    khd = c->cfg->kv_head_dim ? c->cfg->kv_head_dim : c->cfg->head_dim;
+    kv_sz = (size_t)oakc->cap * c->cfg->n_kv_head * khd * sizeof(float);
+    kh_h = malloc(kv_sz ? kv_sz : 1);
+    vh_h = malloc(kv_sz ? kv_sz : 1);
+    std_copy = (AttnKvCache *)malloc((size_t)lkc.n_layer * sizeof(AttnKvCache));
+    if (!kh_h || !vh_h || !std_copy) goto done;
+    if (kv_sz) {
+        if (cudaMemcpy(kh_h, oakc->k, kv_sz, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(vh_h, oakc->v, kv_sz, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+    }
+    memcpy(std_copy, lkc.std, (size_t)lkc.n_layer * sizeof(AttnKvCache));
+    std_copy[layer].k = (float *)kh_h;
+    std_copy[layer].v = (float *)vh_h;
+    lkc.std = std_copy;
+    lp.cache = &lkc;
+
+    lg = *g;
+    lg.plan = &lp;
+    lg.state = st_arr;
+
+    hd = (float *)malloc(out_sz ? out_sz : 1);
+    if (!hd) goto done;
+
+    hc = *c;
+    hc.g = &lg;
+    hc.node = &local;
+    hc.dst = hd;
+    ok = cpu_op_qsa_attn(&hc);
+    if (!ok) goto done;
+
+    if (g->state_backend[k_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(g->state[k_st], ks_h, k_st_sz, cudaMemcpyHostToDevice)
+            != cudaSuccess) { (void)cudaGetLastError(); ok = false; goto done; }
+    } else {
+        memcpy(g->state[k_st], ks_h, k_st_sz);
+    }
+    if (g->state_backend[p_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(g->state[p_st], ps_h, p_st_sz, cudaMemcpyHostToDevice)
+            != cudaSuccess) { (void)cudaGetLastError(); ok = false; goto done; }
+    } else {
+        memcpy(g->state[p_st], ps_h, p_st_sz);
+    }
+    if (kv_sz) {
+        if (cudaMemcpy(oakc->k, kh_h, kv_sz, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(oakc->v, vh_h, kv_sz, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+            goto done;
+        }
+    }
+    oakc->n = std_copy[layer].n;
+    if (cudaMemcpy(c->dst, hd, out_sz, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ok = false;
+    }
+
+done:
+    if (hd) free(hd);
+    for (int k = 0; k < 2 * GRAPH_NODE_MAX_SRC; k++) free(hs[k]);
+    free(ks_h);
+    free(ps_h);
+    free(kh_h);
+    free(vh_h);
+    free(st_arr);
+    free(std_copy);
+    return ok;
+}
+
 bool gpu_graph_op(OpCtx *c) {
     if (!c || !c->g || !c->s || !c->cfg || !c->node || !c->dst || c->od == 0)
         return false;
@@ -1045,12 +1730,24 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_SCALE:          return gpu_op_scale(c);
         case OP_SOFTCAP:        return gpu_op_softcap(c);
         case OP_SOFTMAX:        return gpu_op_softmax(c);
+        case OP_SIGMOID:        return gpu_op_sigmoid(c);
+        case OP_SIGNED_SQRT:    return gpu_op_signed_sqrt(c);
+        case OP_RMS_NORM_GROUPS:return gpu_op_rms_norm_groups(c);
+        case OP_GROUP_REDUCE:   return gpu_op_group_reduce(c);
+        case OP_BROADCAST_MUL:  return gpu_op_broadcast_mul(c);
+        case OP_TOPK:           return gpu_op_topk(c);
+        case OP_GATHER_ROWS:    return gpu_op_gather_rows(c);
+        case OP_BMM:            return gpu_op_bmm(c);
+        case OP_WEIGHTED_SUM:   return gpu_op_weighted_sum(c);
+        case OP_NARROW:         return gpu_op_narrow(c);
         case OP_ROPE_NEOX:      return gpu_op_rope_neox(c);
         case OP_ROPE_NORM:      return gpu_op_rope_norm(c);
         case OP_SIGMOID_GATE:   return gpu_op_sigmoid_gate(c);
         case OP_SSM_CONV:       return gpu_op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return gpu_op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return gpu_op_ssm_delta(c);
         case OP_ATTN:           return gpu_op_attn(c);
+        case OP_QSA_ATTN:       return gpu_op_qsa_attn(c);
         case OP_L2_NORM:        return gpu_host_fallback(c, ink_op_l2_norm);
         case OP_RMS_NORM_VEC_NW:return gpu_host_fallback(c, ink_op_rms_norm_vec_nw);
         case OP_CONCAT:         return gpu_host_fallback(c, ink_op_concat);
@@ -1059,6 +1756,7 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_MIX:            return gpu_host_fallback(c, ink_op_mix);
         case OP_CTRL:           return gpu_host_fallback(c, ink_op_ctrl);
         case OP_MOE:            return gpu_host_fallback(c, ink_op_moe);
+        case OP_MOE_SWIGLU:     return gpu_host_fallback(c, cpu_op_moe_swiglu);
         case OP_SIGMOID_MUL:    return gpu_host_fallback(c, ink_op_sigmoid_mul);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */

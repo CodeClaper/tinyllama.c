@@ -31,6 +31,7 @@
 
 #include "../../def.h"
 #include "../../model/model.h"
+#include "../cpu/cpu_op.h"
 #include "metal.h"
 #include "metal_internal.h"
 #include "metal_op.h"
@@ -224,6 +225,48 @@ static u32 op_param(const OpCtx *c, int k) {
     return c->node->params[k];
 }
 
+static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
+    if (!n) return 0;
+    switch (n->op) {
+        case OP_INPUT:            return 0;
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
+        case OP_MATMUL:
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
+        case OP_EMBED:            return cfg->n_embd;
+        case OP_RMS_NORM:         return n->weights[0]
+                                         ? (u32)n->weights[0]->n_element : 0;
+        case OP_RMS_NORM_HEADS:   return n->params[0] * n->params[3];
+        case OP_SIGMOID_GATE:     return n->params[0] * n->params[1];
+        case OP_SSM_DELTA:        return n->params[1] * n->params[3];
+        case OP_MAMBA2_CONV:
+            return n->params[2] + 2 * n->params[3] * n->params[4];
+        case OP_MAMBA2_SCAN:      return n->params[5];
+        case OP_ATTN:
+        case OP_QSA_ATTN:
+        case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
+        case OP_MOE:
+        case OP_MOE_SWIGLU:
+        case OP_MIX:
+        case OP_CTRL:             return cfg->n_embd;
+        case OP_CONCAT:           return n->params[0] + n->params[1];
+        case OP_SHORT_CONV:       return n->params[2];
+        case OP_RMS_NORM_GROUPS:  return n->params[0] * n->params[1];
+        case OP_GROUP_REDUCE:     return n->params[3] ? n->params[1]
+                                                     : n->params[0];
+        case OP_BROADCAST_MUL:    return n->params[0] * n->params[1];
+        case OP_TOPK:             return 2 * n->params[0];
+        case OP_GATHER_ROWS:      return n->params[0] * n->params[1];
+        case OP_BMM:              return n->params[0] * n->params[2];
+        case OP_WEIGHTED_SUM:     return n->params[1];
+        case OP_NARROW:           return n->params[1];
+        default:
+            return n->src[0] ? node_width(n->src[0], cfg) : 0;
+    }
+}
+
 /* OP_EMBED */
 static bool metal_op_embed(OpCtx *c) {
     TensorInfo *te = c->node->weights[0];
@@ -297,6 +340,11 @@ static bool metal_op_matmul(OpCtx *c) {
     bool tr        = (c->node->op == OP_MATMUL_T);
     u64 rows       = tr ? (u64)w->dim[1] : (u64)w->dim[0];
     u64 cols       = tr ? (u64)w->dim[0] : (u64)w->dim[1];
+    if (w->ndim == 1) {
+        rows = 1;
+        cols = (u64)w->dim[0];
+        tr   = false;
+    }
     id<MTLBuffer> wb = metal_i_weight(w);
     if (!wb) return false;
     id<MTLBuffer> xb, yb;
@@ -476,6 +524,244 @@ static bool metal_op_softmax(OpCtx *c) {
     return true;
 }
 
+static bool metal_op_rms_norm_groups(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || c->od != (u32)n) return false;
+    TensorInfo *tw = c->node->weights[0];
+    id<MTLBuffer> w = tw ? weight_f32(tw) : metal_i_tables();
+    if (!w) return false;
+    if (tw && tw->n_element < n) return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(6 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = ng; p[1] = gs; p[2] = c->od; p[3] = c->base;
+    memcpy(&p[4], &(float){DEFAULT_EPS}, sizeof(float));
+    p[5] = tw ? 1 : 0;
+    id<MTLBuffer> bufs[4] = { src, dst, w, g_args };
+    NSUInteger    offs[4] = { soff, doff, 0, aoff };
+    dispatch("op_rms_norm_groups", bufs, offs, 4, (NSUInteger)c->r * ng);
+    return true;
+}
+
+static bool metal_op_group_reduce(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u32 mode = op_param(c, 2), axis = op_param(c, 3);
+    if (ng == 0 || gs == 0 || mode > 1 || axis > 1) return false;
+    if ((axis == 0 && c->od != ng) || (axis == 1 && c->od != gs))
+        return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(8 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = ng; p[1] = gs; p[2] = mode; p[3] = axis; p[4] = c->od; p[5] = c->base;
+    put_u64(p, 6, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[3] = { src, dst, g_args };
+    NSUInteger    offs[3] = { soff, doff, aoff };
+    dispatch("op_group_reduce", bufs, offs, 3, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_sigmoid(OpCtx *c) {
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(4 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = c->od; p[1] = c->base;
+    put_u64(p, 2, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[3] = { src, dst, g_args };
+    NSUInteger    offs[3] = { soff, doff, aoff };
+    dispatch("op_sigmoid", bufs, offs, 3, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_signed_sqrt(OpCtx *c) {
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(4 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = c->od; p[1] = c->base;
+    put_u64(p, 2, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[3] = { src, dst, g_args };
+    NSUInteger    offs[3] = { soff, doff, aoff };
+    dispatch("op_signed_sqrt", bufs, offs, 3, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_broadcast_mul(OpCtx *c) {
+    u32 ng = op_param(c, 0), nv = op_param(c, 1);
+    if (ng == 0 || nv == 0 || c->od != ng * nv) return false;
+    id<MTLBuffer> gates, values, dst;
+    NSUInteger go, vo, doff;
+    if (!bind_ptr(op_src(c, 0), &gates, &go) ||
+        !bind_ptr(op_src(c, 1), &values, &vo) ||
+        !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(7 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = ng; p[1] = nv; p[2] = c->od; p[3] = c->base;
+    put_u64(p, 4, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[4] = { gates, values, dst, g_args };
+    NSUInteger    offs[4] = { go, vo, doff, aoff };
+    dispatch("op_broadcast_mul", bufs, offs, 4, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_bmm(OpCtx *c) {
+    u32 m = op_param(c, 0), k = op_param(c, 1), n = op_param(c, 2);
+    u32 ta = op_param(c, 3), tb = op_param(c, 4);
+    if (m == 0 || k == 0 || n == 0 || c->od != m * n) return false;
+    id<MTLBuffer> a, b, dst;
+    NSUInteger ao, bo, doff;
+    if (!bind_ptr(op_src(c, 0), &a, &ao) || !bind_ptr(op_src(c, 1), &b, &bo) ||
+        !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(9 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = m; p[1] = k; p[2] = n; p[3] = ta; p[4] = tb;
+    p[5] = c->od; p[6] = c->base;
+    put_u64(p, 7, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[4] = { a, b, dst, g_args };
+    NSUInteger    offs[4] = { ao, bo, doff, aoff };
+    dispatch("op_bmm", bufs, offs, 4, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_weighted_sum(OpCtx *c) {
+    u32 ns = op_param(c, 0), od = op_param(c, 1);
+    if (ns == 0 || od == 0 || c->od != od) return false;
+    u32 w_stride = node_width(c->node->src[1], c->cfg);
+    if (w_stride < ns) return false;
+    id<MTLBuffer> slots, weights, dst;
+    NSUInteger so, wo, doff;
+    if (!bind_ptr(op_src(c, 0), &slots, &so) ||
+        !bind_ptr(op_src(c, 1), &weights, &wo) ||
+        !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(7 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = ns; p[1] = od; p[2] = w_stride; p[3] = c->base;
+    put_u64(p, 4, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[4] = { slots, weights, dst, g_args };
+    NSUInteger    offs[4] = { so, wo, doff, aoff };
+    dispatch("op_weighted_sum", bufs, offs, 4, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_narrow(OpCtx *c) {
+    u32 off = op_param(c, 0), len = op_param(c, 1);
+    if (len == 0 || c->od != len) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || (u64)off + len > sw) return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(7 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = sw; p[1] = off; p[2] = len; p[3] = c->base;
+    put_u64(p, 4, (u64)c->r * c->od);
+    id<MTLBuffer> bufs[3] = { src, dst, g_args };
+    NSUInteger    offs[3] = { soff, doff, aoff };
+    dispatch("op_narrow", bufs, offs, 3, op_blocks((u64)c->r * c->od));
+    return true;
+}
+
+static bool metal_op_topk(OpCtx *c) {
+    u32 k = op_param(c, 0);
+    if (k == 0 || c->od != 2 * k) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || k > sw) return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(4 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = sw; p[1] = k; p[2] = c->base; p[3] = c->r;
+    id<MTLBuffer> bufs[3] = { src, dst, g_args };
+    NSUInteger    offs[3] = { soff, doff, aoff };
+    dispatch("op_topk", bufs, offs, 3, op_blocks((u64)c->r));
+    return true;
+}
+
+static bool metal_gather_run(TensorInfo *table, const u32 *ids, u32 n_ids,
+                             u32 count, u64 base_mul, u64 stride,
+                             float *out) {
+    id<MTLBuffer> raw = metal_i_weight(table);
+    if (!raw) return false;
+    id<MTLBuffer> ib, ob;
+    NSUInteger io, oo;
+    if (!bind_ptr(ids, &ib, &io) || !bind_ptr(out, &ob, &oo)) return false;
+    NSUInteger aoff = args_alloc(7 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = table->type; p[1] = n_ids; p[2] = count;
+    put_u64(p, 3, base_mul);
+    put_u64(p, 5, stride);
+    id<MTLBuffer> bufs[5] = { raw, ib, ob, metal_i_tables(), g_args };
+    NSUInteger    offs[5] = { 0, io, oo, 0, aoff };
+    dispatch("op_dequant_gather", bufs, offs, 5, op_blocks((u64)n_ids * count));
+    return true;
+}
+
+static bool metal_op_gather_rows(OpCtx *c) {
+    u32 ids_per_row = op_param(c, 0), row_dim = op_param(c, 1);
+    if (ids_per_row == 0 || row_dim == 0 ||
+        c->od != ids_per_row * row_dim)
+        return false;
+    u32 ids_stride = node_width(c->node->src[0], c->cfg);
+    if (ids_stride < ids_per_row) ids_stride = ids_per_row;
+    TensorInfo *table = c->node->weights[0];
+    if (!table || table->ndim < 2) return false;
+
+    u64 base_mul, stride;
+    if (table->dim[1] == (i64)row_dim) {
+        base_mul = row_dim;
+        stride   = 1;
+    } else if (table->dim[0] == (i64)row_dim) {
+        base_mul = 1;
+        stride   = (u64)table->dim[1];
+    } else {
+        return false;
+    }
+
+    const u32 *ids = (const u32 *)op_src(c, 0);
+    if (ids_stride == ids_per_row) {
+        u64 total_ids = (u64)c->r * ids_per_row;
+        if (total_ids > UINT32_MAX) return false;
+        return metal_gather_run(table,
+            ids + (u64)c->base * ids_per_row, (u32)total_ids,
+            row_dim, base_mul, stride, c->dst);
+    }
+    for (u32 p = 0; p < c->r; p++) {
+        if (!metal_gather_run(table,
+                ids + ((u64)c->base + p) * ids_stride, ids_per_row,
+                row_dim, base_mul, stride,
+                c->dst + (u64)p * ids_per_row * row_dim))
+            return false;
+    }
+    return true;
+}
+
 /* OP_ROPE_NEOX */
 static bool metal_op_rope_neox(OpCtx *c) {
     u32 bits = op_param(c, 0);
@@ -572,6 +858,31 @@ static bool metal_op_ssm_conv(OpCtx *c) {
     return true;
 }
 
+/* OP_SSM_CONV_PLE */
+static bool metal_op_ssm_conv_ple(OpCtx *c) {
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    const void *host = c->g->state[st];
+    if (!host) return false;
+    size_t hist = (size_t)(ck > 1 ? (ck - 1) * dil : 0);
+    size_t sn = (hist ? hist : 1) * c->od * sizeof(float);
+    id<MTLBuffer> state = state_get(host, sn, c->pos == 0);
+    id<MTLBuffer> cw = weight_f32(c->node->weights[0]);
+    if (!state || !cw) return false;
+    id<MTLBuffer> src, dst;
+    NSUInteger soff, doff;
+    if (!bind_ptr(op_src(c, 0), &src, &soff) || !bind_ptr(c->dst, &dst, &doff))
+        return false;
+    NSUInteger aoff = args_alloc(5 * sizeof(uint32_t));
+    if (aoff == (NSUInteger)-1) return false;
+    uint32_t *p = args_ptr(aoff);
+    p[0] = c->od; p[1] = ck; p[2] = dil; p[3] = c->r; p[4] = c->base;
+    id<MTLBuffer> bufs[5] = { src, dst, cw, state, g_args };
+    NSUInteger    offs[5] = { soff, doff, 0, 0, aoff };
+    dispatch("op_ssm_conv_ple", bufs, offs, 5, 1);
+    return true;
+}
+
 /* OP_SSM_DELTA */
 static bool metal_op_ssm_delta(OpCtx *c) {
     u32 st = op_param(c, 0), n_v = op_param(c, 1);
@@ -656,7 +967,19 @@ static bool metal_op_attn(OpCtx *c) {
     akc->n = c->pos + c->n;
 
     /* Phase 2: causal attention over the cache. */
-    NSUInteger aoff2 = args_alloc(10 * sizeof(uint32_t));
+    const float *mptr = c->node->src[3] ? op_src(c, 3) : NULL;
+    u32 mask_sw = 0;
+    id<MTLBuffer> mb = metal_i_tables();
+    NSUInteger moff = 0;
+    if (mptr) {
+        mask_sw = node_width(c->node->src[3], c->cfg);
+        if (!mask_sw) return false;
+        u64 max_keys = (u64)c->pos + c->n;
+        u32 max_vis = (win && max_keys > win) ? win : (u32)max_keys;
+        if (mask_sw < max_vis) return false;
+        if (!bind_ptr(mptr, &mb, &moff)) return false;
+    }
+    NSUInteger aoff2 = args_alloc(11 * sizeof(uint32_t));
     if (aoff2 == (NSUInteger)-1) return false;
     uint32_t *q = args_ptr(aoff2);
     q[0] = n_head; q[1] = gqa; q[2] = c->cfg->head_dim; q[3] = khd; q[4] = c->q_dim;
@@ -664,12 +987,13 @@ static bool metal_op_attn(OpCtx *c) {
     q[7] = c->pos;
     memcpy(&q[8], &c->scale, sizeof(float));
     q[9] = win;
+    q[10] = mask_sw;
     id<MTLBuffer> qd;
     NSUInteger qoff;
     if (!bind_ptr(op_src(c, 0), &qd, &qoff)) return false;
-    id<MTLBuffer> bufs2[5] = { qd, ck, cv, dst, g_args };
-    NSUInteger    offs2[5] = { qoff, cko, cvo, doff, aoff2 };
-    dispatch("op_attn", bufs2, offs2, 5, (NSUInteger)c->r * n_head);
+    id<MTLBuffer> bufs2[6] = { qd, ck, cv, dst, g_args, mb };
+    NSUInteger    offs2[6] = { qoff, cko, cvo, doff, aoff2, moff };
+    dispatch("op_attn", bufs2, offs2, 6, (NSUInteger)c->r * n_head);
     return true;
 }
 
@@ -697,10 +1021,21 @@ bool metal_graph_op(OpCtx *c) {
         case OP_SCALE:          return metal_op_scale(c);
         case OP_SOFTCAP:        return metal_op_softcap(c);
         case OP_SOFTMAX:        return metal_op_softmax(c);
+        case OP_SIGMOID:        return metal_op_sigmoid(c);
+        case OP_SIGNED_SQRT:    return metal_op_signed_sqrt(c);
+        case OP_RMS_NORM_GROUPS:return metal_op_rms_norm_groups(c);
+        case OP_GROUP_REDUCE:   return metal_op_group_reduce(c);
+        case OP_BROADCAST_MUL:  return metal_op_broadcast_mul(c);
+        case OP_TOPK:           return metal_op_topk(c);
+        case OP_GATHER_ROWS:    return metal_op_gather_rows(c);
+        case OP_BMM:            return metal_op_bmm(c);
+        case OP_WEIGHTED_SUM:   return metal_op_weighted_sum(c);
+        case OP_NARROW:         return metal_op_narrow(c);
         case OP_ROPE_NEOX:      return metal_op_rope_neox(c);
         case OP_ROPE_NORM:      return metal_op_rope_norm(c);
         case OP_SIGMOID_GATE:   return metal_op_sigmoid_gate(c);
         case OP_SSM_CONV:       return metal_op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return metal_op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return metal_op_ssm_delta(c);
         case OP_ATTN:           return metal_op_attn(c);
         /* Data-dependent Inkling ops run on the host; Metal's shared
@@ -713,6 +1048,7 @@ bool metal_graph_op(OpCtx *c) {
         case OP_MIX:            return ink_op_mix(c);
         case OP_CTRL:           return ink_op_ctrl(c);
         case OP_MOE:            return ink_op_moe(c);
+        case OP_MOE_SWIGLU:     return cpu_op_moe_swiglu(c);
         case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         default:                return false;
     }

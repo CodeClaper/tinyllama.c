@@ -31,6 +31,50 @@ static u32 op_param(const OpCtx *c, int k) {
     return c->node->params[k];
 }
 
+/* Output width of a node, mirroring graph.c node_out_dim() for the
+ * cases needed by the generic atomic ops. */
+static u32 node_width(const GraphNode *n, const ArchConfig *cfg) {
+    if (!n) return 0;
+    switch (n->op) {
+        case OP_INPUT:            return 0;
+        case OP_PLE_IDS:          return n->params[0];
+        case OP_MATMUL_T:         return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[1];
+        case OP_MATMUL:
+        case OP_MATMULARRY:       return n->weights[0]->ndim == 1
+                                         ? 1 : (u32)n->weights[0]->dim[0];
+        case OP_EMBED:            return cfg->n_embd;
+        case OP_RMS_NORM:         return n->weights[0]
+                                         ? (u32)n->weights[0]->n_element : 0;
+        case OP_RMS_NORM_HEADS:   return n->params[0] * n->params[3];
+        case OP_SIGMOID_GATE:     return n->params[0] * n->params[1];
+        case OP_SSM_DELTA:        return n->params[1] * n->params[3];
+        case OP_MAMBA2_CONV:
+            return n->params[2] + 2 * n->params[3] * n->params[4];
+        case OP_MAMBA2_SCAN:      return n->params[5];
+        case OP_ATTN:
+        case OP_QSA_ATTN:
+        case OP_REL_ATTN:         return cfg->n_head * cfg->head_dim;
+        case OP_MOE:
+        case OP_MOE_SWIGLU:
+        case OP_MIX:
+        case OP_CTRL:             return cfg->n_embd;
+        case OP_CONCAT:           return n->params[0] + n->params[1];
+        case OP_SHORT_CONV:       return n->params[2];
+        case OP_RMS_NORM_GROUPS:  return n->params[0] * n->params[1];
+        case OP_GROUP_REDUCE:     return n->params[3] ? n->params[1]
+                                                     : n->params[0];
+        case OP_BROADCAST_MUL:    return n->params[0] * n->params[1];
+        case OP_TOPK:             return 2 * n->params[0];
+        case OP_GATHER_ROWS:      return n->params[0] * n->params[1];
+        case OP_BMM:              return n->params[0] * n->params[2];
+        case OP_WEIGHTED_SUM:     return n->params[1];
+        case OP_NARROW:           return n->params[1];
+        default:
+            return n->src[0] ? node_width(n->src[0], cfg) : 0;
+    }
+}
+
 /* ---- CPU compute kernels (moved from core.c) -------------------
  * Used only by the op_* functions below, so they live in this
  * translation unit.  The CUDA/Metal twins are device kernels in
@@ -329,10 +373,13 @@ static bool mat_mat_mul(float *Y, TensorInfo *tw, const float *X,
 }
 
 
-/* SiLU activation in-place. */
+/* SiLU activation in-place (stable for large inputs under fast-math). */
 static void silu(float *x, int n) {
-    for (int i = 0; i < n; i++)
-        x[i] = x[i] / (1.0f + expf(-x[i]));
+    for (int i = 0; i < n; i++) {
+        float v = x[i];
+        x[i] = (v >= 0.0f) ? v / (1.0f + expf(-v))
+                           : (v * expf(v)) / (1.0f + expf(v));
+    }
 }
 
 /* Softmax in-place on a slice of length n. */
@@ -356,10 +403,14 @@ static float softplus(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
-/* Sigmoid: y = 1 / (1 + exp(-x)).  Naturally stable: for x << -88,
- * expf(-x) overflows to +inf and the result saturates to 0. */
+/* Sigmoid: stable for large magnitudes under fast-math/vectorisation. */
 static float sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    if (x >= 0.0f) {
+        float e = expf(-x);
+        return 1.0f / (1.0f + e);
+    }
+    float e = expf(x);
+    return e / (1.0f + e);
 }
 
 /* ---- SSM (Gated DeltaNet) kernels ----
@@ -533,9 +584,79 @@ static bool op_rms_norm(OpCtx *c) {
     return true;
 }
 
+static bool op_rms_norm_groups(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || c->od != (u32)n) return false;
+
+    TensorInfo *tw = c->node->weights[0];
+    float *w = NULL;
+    if (tw) {
+        if (tw->n_element < n) return false;
+        w = smalloc((size_t)n * sizeof(float));
+        if (!w) return false;
+        tensor_get_f32_batch(tw, 0, n, w);
+    }
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * n;
+        float *dp = c->dst + (u64)p * n;
+        for (u32 g = 0; g < ng; g++) {
+            const float *sg = sp + (u64)g * gs;
+            float *dg = dp + (u64)g * gs;
+            float ss = 0.0f;
+            for (u32 i = 0; i < gs; i++) ss += sg[i] * sg[i];
+            float scale = 1.0f / sqrtf(ss / (float)gs + DEFAULT_EPS);
+            const float *wg = w ? w + (u64)g * gs : NULL;
+            for (u32 i = 0; i < gs; i++)
+                dg[i] = sg[i] * scale * (wg ? wg[i] : 1.0f);
+        }
+    }
+    sfree(w);
+    return true;
+}
+
+static bool op_group_reduce(OpCtx *c) {
+    u32 ng = op_param(c, 0), gs = op_param(c, 1);
+    u32 mode = op_param(c, 2), axis = op_param(c, 3);
+    u64 n = (u64)ng * gs;
+    if (n == 0 || (mode != 0 && mode != 1) || (axis != 0 && axis != 1))
+        return false;
+    if ((axis == 0 && c->od != ng) || (axis == 1 && c->od != gs))
+        return false;
+
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * n;
+        float *dp = c->dst + (u64)p * c->od;
+        if (axis == 0) {
+            for (u32 g = 0; g < ng; g++) {
+                float sum = 0.0f;
+                for (u32 i = 0; i < gs; i++) sum += sp[(u64)g * gs + i];
+                dp[g] = mode ? sum / (float)gs : sum;
+            }
+        } else {
+            for (u32 i = 0; i < gs; i++) {
+                float sum = 0.0f;
+                for (u32 g = 0; g < ng; g++) sum += sp[(u64)g * gs + i];
+                dp[i] = mode ? sum / (float)ng : sum;
+            }
+        }
+    }
+    return true;
+}
+
 static bool op_matmul(OpCtx *c) {
     TensorInfo *w = c->node->weights[0];
     bool tr       = (c->node->op == OP_MATMUL_T);
+    if (w->ndim == 1) {
+        u32 in = (u32)w->dim[0];
+        if (c->od != 1) return false;
+        const float *x = op_src(c, 0) + (u64)c->base * in;
+        for (u32 p = 0; p < c->r; p++)
+            c->dst[p] = gguf_dot_batch(w, 0, in, x + (u64)p * in);
+        return true;
+    }
     u32 in        = (u32)(tr ? w->dim[0] : w->dim[1]);
     float *x      = op_src(c, 0) + (u64)c->base * in;
 
@@ -586,6 +707,17 @@ static bool op_unary(OpCtx *c, void (*f)(float *, int)) {
 /* softmax() takes a u32 count; adapt it to the unary signature. */
 static void softmax_n(float *x, int n) { softmax(x, (u32)n); }
 
+static void sigmoid_n(float *x, int n) {
+    for (int i = 0; i < n; i++) x[i] = sigmoid(x[i]);
+}
+
+static void signed_sqrt_n(float *x, int n) {
+    for (int i = 0; i < n; i++) {
+        float v = x[i];
+        x[i] = (v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f)) * sqrtf(fabsf(v));
+    }
+}
+
 /* tanh-approximation GELU (== ggml_gelu / HF gelu_pytorch_tanh). */
 static void gelu_n(float *x, int n) {
     const float GELU_COEF_A     = 0.044715f;
@@ -599,6 +731,154 @@ static void gelu_n(float *x, int n) {
 static bool op_silu(OpCtx *c)    { return op_unary(c, silu); }
 static bool op_gelu(OpCtx *c)    { return op_unary(c, gelu_n); }
 static bool op_softmax(OpCtx *c) { return op_unary(c, softmax_n); }
+static bool op_sigmoid(OpCtx *c) { return op_unary(c, sigmoid_n); }
+static bool op_signed_sqrt(OpCtx *c) { return op_unary(c, signed_sqrt_n); }
+
+static bool op_broadcast_mul(OpCtx *c) {
+    u32 ng = op_param(c, 0), nv = op_param(c, 1);
+    if (ng == 0 || nv == 0 || c->od != ng * nv) return false;
+    float *gates  = op_src(c, 0);
+    float *values = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *gr = gates  + ((u64)c->base + p) * ng;
+        const float *vr = values + ((u64)c->base + p) * nv;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 g = 0; g < ng; g++)
+            for (u32 d = 0; d < nv; d++)
+                dp[(u64)g * nv + d] = gr[g] * vr[d];
+    }
+    return true;
+}
+
+/* Top-k over a row: output packs [k float values][k u32 indices]. */
+static bool op_topk(OpCtx *c) {
+    u32 k = op_param(c, 0);
+    if (k == 0 || c->od != 2 * k) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || k > sw) return false;
+    float *src = op_src(c, 0);
+    float *vals = smalloc((u64)k * sizeof(float));
+    u32   *ids  = smalloc((u64)k * sizeof(u32));
+    if (!vals || !ids) { sfree(vals); sfree(ids); return false; }
+
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * sw;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 j = 0; j < k; j++) {
+            vals[j] = -INFINITY;
+            ids[j]  = 0;
+        }
+        for (u32 i = 0; i < sw; i++) {
+            float v = sp[i];
+            if (v <= vals[k - 1]) continue;
+            u32 pos = k - 1;
+            while (pos > 0 && v > vals[pos - 1]) {
+                vals[pos] = vals[pos - 1];
+                ids[pos]  = ids[pos - 1];
+                pos--;
+            }
+            vals[pos] = v;
+            ids[pos]  = i;
+        }
+        for (u32 j = 0; j < k; j++) {
+            dp[j] = vals[j];
+            ((u32 *)(dp + k))[j] = ids[j];
+        }
+    }
+    sfree(vals);
+    sfree(ids);
+    return true;
+}
+
+static bool op_gather_rows(OpCtx *c) {
+    u32 ids_per_row = op_param(c, 0), row_dim = op_param(c, 1);
+    if (ids_per_row == 0 || row_dim == 0 ||
+        c->od != ids_per_row * row_dim)
+        return false;
+    u32 ids_stride = node_width(c->node->src[0], c->cfg);
+    if (ids_stride < ids_per_row) ids_stride = ids_per_row;
+    TensorInfo *table = c->node->weights[0];
+    if (!table || table->ndim < 2 || table->dim[1] < (i64)row_dim)
+        return false;
+    u64 n_rows = (u64)table->dim[0];
+    u64 row_stride = (u64)table->dim[1];
+
+    const u32 *ids = (const u32 *)op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const u32 *ip = ids + ((u64)c->base + p) * ids_stride;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 h = 0; h < ids_per_row; h++) {
+            u64 id = ip[h];
+            if (id >= n_rows) return false;
+            tensor_get_f32_batch(table, id * row_stride, row_dim,
+                                 dp + (u64)h * row_dim);
+        }
+    }
+    return true;
+}
+
+static bool op_bmm(OpCtx *c) {
+    u32 m = op_param(c, 0), k = op_param(c, 1), n = op_param(c, 2);
+    bool ta = op_param(c, 3) != 0, tb = op_param(c, 4) != 0;
+    if (m == 0 || k == 0 || n == 0 || c->od != m * n) return false;
+    u32 a_width = m * k, b_width = k * n;
+    float *a = op_src(c, 0);
+    float *b = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *ap = a + ((u64)c->base + p) * a_width;
+        const float *bp = b + ((u64)c->base + p) * b_width;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 i = 0; i < m; i++) {
+            for (u32 j = 0; j < n; j++) {
+                float sum = 0.0f;
+                for (u32 t = 0; t < k; t++) {
+                    float av = ta ? ap[(u64)t * m + i]
+                                  : ap[(u64)i * k + t];
+                    float bv = tb ? bp[(u64)j * k + t]
+                                  : bp[(u64)t * n + j];
+                    sum += av * bv;
+                }
+                dp[(u64)i * n + j] = sum;
+            }
+        }
+    }
+    return true;
+}
+
+static bool op_weighted_sum(OpCtx *c) {
+    u32 ns = op_param(c, 0), od = op_param(c, 1);
+    if (ns == 0 || od == 0 || c->od != od) return false;
+    u32 w_stride = node_width(c->node->src[1], c->cfg);
+    if (w_stride < ns) return false;
+    float *slots = op_src(c, 0);
+    float *weights = op_src(c, 1);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = slots + ((u64)c->base + p) * ns * od;
+        const float *wp = weights + ((u64)c->base + p) * w_stride;
+        float *dp = c->dst + (u64)p * c->od;
+        for (u32 d = 0; d < od; d++) {
+            float sum = 0.0f;
+            for (u32 s = 0; s < ns; s++)
+                sum += sp[(u64)s * od + d] * wp[s];
+            dp[d] = sum;
+        }
+    }
+    return true;
+}
+
+static bool op_narrow(OpCtx *c) {
+    u32 off = op_param(c, 0), len = op_param(c, 1);
+    if (len == 0 || c->od != len) return false;
+    u32 sw = node_width(c->node->src[0], c->cfg);
+    if (sw == 0 || (u64)off + len > sw) return false;
+    float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        memcpy(c->dst + (u64)p * len,
+               src + ((u64)c->base + p) * sw + off,
+               (size_t)len * sizeof(float));
+    }
+    return true;
+}
 
 static bool op_scale(OpCtx *c) {
     u32 bits = op_param(c, 0);
@@ -761,6 +1041,144 @@ static bool op_ssm_conv(OpCtx *c) {
         causal_conv1d_step(dp, dp, cw, state, c->od, ck);
     }
     sfree(cw);
+    return true;
+}
+
+static bool op_ssm_conv_ple(OpCtx *c) {
+    /* Dilated depthwise causal conv1d (PLE n-gram conv): tap k reads
+     * raw input at lag (kernel - 1 - k) * dilation.  The state holds
+     * the last (kernel - 1) * dilation raw input rows, oldest first. */
+    u32 st = op_param(c, 0), ck = op_param(c, 1), dil = op_param(c, 2);
+    if (st >= c->g->n_state || ck == 0 || dil == 0) return false;
+    float *state = (float *)c->g->state[st];
+    float *src   = op_src(c, 0);
+    u32 channels = c->od;
+    u32 hist     = (ck - 1) * dil;
+    float *cw    = smalloc((u64)ck * channels * sizeof(float));
+    if (!cw) return false;
+    tensor_get_f32_batch(c->node->weights[0], 0, (u64)ck * channels, cw);
+
+    for (u32 p = 0; p < c->r; p++) {
+        const float *sp = src + ((u64)c->base + p) * channels;
+        float *dp = c->dst + (u64)p * channels;
+        for (u32 ch = 0; ch < channels; ch++) {
+            float sum = 0.0f;
+            for (u32 k = 0; k < ck; k++) {
+                float x = (k == ck - 1)
+                        ? sp[ch]
+                        : state[(u64)k * dil * channels + ch];
+                sum += x * cw[(u64)ch * ck + k];
+            }
+            dp[ch] = sum;
+        }
+        if (hist > 0) {
+            if (hist > 1)
+                memmove(state, state + channels,
+                        (u64)(hist - 1) * channels * sizeof(float));
+            memcpy(state + (u64)(hist - 1) * channels, sp,
+                   (u64)channels * sizeof(float));
+        }
+    }
+    sfree(cw);
+    return true;
+}
+
+/* Softmax top-k SwiGLU MoE with separate gate/up/down expert tensors.
+ * Routed output already excludes the shared expert (built as ordinary
+ * graph matmuls by the architecture). */
+bool cpu_op_moe_swiglu(OpCtx *c) {
+    if (!c || !c->node || !c->dst) return false;
+
+    u32 n_exp  = op_param(c, 0);
+    u32 n_used = op_param(c, 1);
+    u32 n_ff   = op_param(c, 2);
+    u32 ne     = c->cfg->n_embd;
+    TensorInfo *t_gi = c->node->weights[0];
+    TensorInfo *t_ge = c->node->weights[1];
+    TensorInfo *t_ue = c->node->weights[2];
+    TensorInfo *t_dn = c->node->weights[3];
+
+    if (!t_gi || !t_ge || !t_ue || !t_dn || ne == 0 || c->od != ne ||
+        n_exp == 0 || n_used == 0 || n_used > n_exp || n_ff == 0)
+        return false;
+
+    u64 gate_elems = (u64)n_exp * n_ff * ne;
+    u64 down_elems = (u64)n_exp * ne * n_ff;
+    if ((u64)t_gi->n_element < (u64)n_exp * ne ||
+        (u64)t_ge->n_element < gate_elems ||
+        (u64)t_ue->n_element < gate_elems ||
+        (u64)t_dn->n_element < down_elems) {
+        slog(WARN, "moe_swiglu: expert tensor shape mismatch");
+        return false;
+    }
+
+    float *probs  = smalloc((u64)n_exp * sizeof(float));
+    u32   *chosen = smalloc((u64)n_used * sizeof(u32));
+    float *weights = smalloc((u64)n_used * sizeof(float));
+    float *hidden = smalloc((u64)n_ff * sizeof(float));
+    if (!probs || !chosen || !weights || !hidden) {
+        sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
+        return false;
+    }
+
+    const float *src = op_src(c, 0);
+    for (u32 p = 0; p < c->r; p++) {
+        const float *x = src + ((u64)c->base + p) * ne;
+        float *dst = c->dst + (u64)p * ne;
+
+        /* Router: softmax over all experts, then top-k. */
+        for (u32 e = 0; e < n_exp; e++)
+            probs[e] = gguf_dot_batch(t_gi, (u64)e * ne, ne, x);
+        softmax(probs, n_exp);
+
+        for (u32 k = 0; k < n_used; k++) {
+            i32 best = -1;
+            float bestv = -INFINITY;
+            for (u32 e = 0; e < n_exp; e++) {
+                bool taken = false;
+                for (u32 j = 0; j < k; j++)
+                    if (chosen[j] == e) { taken = true; break; }
+                if (!taken && probs[e] > bestv) {
+                    bestv = probs[e];
+                    best = (i32)e;
+                }
+            }
+            if (best < 0) {
+                sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
+                return false;
+            }
+            chosen[k] = (u32)best;
+            weights[k] = probs[best];
+        }
+
+        /* norm_topk_prob = true in Qwen4-Exp. */
+        float wsum = 0.0f;
+        for (u32 k = 0; k < n_used; k++) wsum += weights[k];
+        float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+
+        memset(dst, 0, (size_t)ne * sizeof(float));
+
+        for (u32 k = 0; k < n_used; k++) {
+            u32 e = chosen[k];
+            float w = weights[k] * inv;
+            u64 gbase = (u64)e * n_ff * ne;
+            u64 dbase = (u64)e * ne * n_ff;
+
+            for (u32 r = 0; r < n_ff; r++) {
+                u64 off = gbase + (u64)r * ne;
+                float g = gguf_dot_batch(t_ge, off, ne, x);
+                float u = gguf_dot_batch(t_ue, off, ne, x);
+                hidden[r] = (g * sigmoid(g)) * u;
+            }
+            for (u32 j = 0; j < ne; j++) {
+                float v = gguf_dot_batch(t_dn, dbase + (u64)j * n_ff, n_ff,
+                                         hidden);
+                dst[j] += w * v;
+            }
+        }
+    }
+
+    sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
     return true;
 }
 
@@ -962,6 +1380,251 @@ static bool op_mamba2_scan(OpCtx *c) {
     return true;
 }
 
+static void qsa_heap_sift_down(float *val, u32 *idx, u32 n, u32 i) {
+    for (;;) {
+        u32 l = 2 * i + 1;
+        if (l >= n) break;
+        u32 r = l + 1;
+        u32 m = l;
+        if (r < n && val[r] < val[l]) m = r;
+        if (val[i] <= val[m]) break;
+        float tv = val[i]; val[i] = val[m]; val[m] = tv;
+        u32 ti = idx[i]; idx[i] = idx[m]; idx[m] = ti;
+        i = m;
+    }
+}
+
+static void qsa_heap_add(float *val, u32 *idx, u32 *n, u32 cap,
+                         float v, u32 id) {
+    if (cap == 0) return;
+    if (*n < cap) {
+        u32 i = (*n)++;
+        val[i] = v;
+        idx[i] = id;
+        while (i > 0) {
+            u32 p = (i - 1) / 2;
+            if (val[p] <= val[i]) break;
+            float tv = val[p]; val[p] = val[i]; val[i] = tv;
+            u32 ti = idx[p]; idx[p] = idx[i]; idx[i] = ti;
+            i = p;
+        }
+    } else if (v > val[0]) {
+        val[0] = v;
+        idx[0] = id;
+        qsa_heap_sift_down(val, idx, *n, 0);
+    }
+}
+
+/* Normalize one indexer key vector and apply partial RoPE in place. */
+static void qsa_norm_rope(float *v, const float *norm_w, u32 dim,
+                          u32 rope_dim, u32 pos, float theta) {
+    float ss = 0.0f;
+    for (u32 i = 0; i < dim; i++) ss += v[i] * v[i];
+    float sc = 1.0f / sqrtf(ss / (float)dim + DEFAULT_EPS);
+    for (u32 i = 0; i < dim; i++) v[i] *= sc * norm_w[i];
+    rope_partial(v, 1, dim, rope_dim, pos, theta);
+}
+
+static bool op_qsa_attn(OpCtx *c) {
+    /* Sparse QSA attention: write K/V into the standard cache, maintain
+     * the indexer raw-key cache and completed block pools, select the
+     * top compressed blocks plus the incomplete tail per query, and
+     * attend only over those token positions. */
+    u32 layer   = op_param(c, 0);
+    u32 ratio   = op_param(c, 1);
+    u32 top_k   = op_param(c, 2);
+    u32 idx_nh  = op_param(c, 3);
+    u32 idx_dim = op_param(c, 4);
+    u32 k_st    = op_param(c, 5);
+    u32 p_st    = op_param(c, 6);
+    u32 theta_bits = op_param(c, 7);
+    u32 rope_dim = op_param(c, 8);
+    float theta;
+    memcpy(&theta, &theta_bits, sizeof(theta));
+
+    KvCache *kc = c->g->plan ? c->g->plan->cache : NULL;
+    if (!kc || !kc->std || layer >= kc->n_layer) return false;
+    AttnKvCache *akc = &kc->std[layer];
+    if (!akc->k || !akc->v) return false;
+
+    if (k_st >= c->g->n_state || p_st >= c->g->n_state ||
+        ratio == 0 || top_k == 0 || idx_nh == 0 || idx_dim == 0 ||
+        rope_dim == 0 || rope_dim > idx_dim)
+        return false;
+
+    float *kcache = (float *)c->g->state[k_st];
+    float *pcache = (float *)c->g->state[p_st];
+    if (!kcache || !pcache || !c->node->weights[0] ||
+        !c->node->src2[0])
+        return false;
+    TensorInfo *t_knorm = c->node->weights[0];
+    if (t_knorm->n_element < idx_dim || c->od != c->q_dim) return false;
+
+    u32 n_head = c->cfg->n_head;
+    u32 n_kv   = c->cfg->n_kv_head;
+    u32 hd     = c->cfg->head_dim;
+    u32 khd    = c->cfg->kv_head_dim ? c->cfg->kv_head_dim : hd;
+    if (n_kv == 0 || n_head % n_kv != 0 || hd != khd) return false;
+    u32 gqa = n_head / n_kv;
+    u32 hs  = akc->cap * khd;
+
+    u32 n_tok = c->r;
+    u32 base  = c->base;
+    u32 pos0  = c->pos + base;
+    if ((u64)pos0 + n_tok > c->s->ctx_size) return false;
+
+    float *q    = op_src(c, 0);
+    float *k    = op_src(c, 1);
+    float *v    = op_src(c, 2);
+    float *iq   = op_src(c, 3);
+    float *ikr  = (float *)c->node->src2[0]->data;
+    u32 q_dim   = c->q_dim;
+    u32 kv_dim  = c->kv_dim;
+
+    KvRadixCache *radix = (KvRadixCache *)c->g->plan->radix;
+    u32 *slots = NULL;
+    if (radix) {
+        if (radix->req.len < pos0 + n_tok) return false;
+        slots = radix->req.slots;
+    }
+
+    /* Write K/V into the standard attention cache. */
+    for (u32 i = 0; i < n_tok; i++) {
+        u32 pos = pos0 + i;
+        u32 slot = slots ? slots[pos] : pos;
+        if (slot >= akc->cap) return false;
+        const float *kr = k + (u64)(base + i) * kv_dim;
+        const float *vr = v + (u64)(base + i) * kv_dim;
+        for (u32 h = 0; h < n_kv; h++) {
+            memcpy(akc->k + (u64)h * hs + (u64)slot * khd,
+                   kr + (u64)h * khd, (size_t)khd * sizeof(float));
+            memcpy(akc->v + (u64)h * hs + (u64)slot * khd,
+                   vr + (u64)h * khd, (size_t)khd * sizeof(float));
+        }
+    }
+    akc->n = pos0 + n_tok;
+
+    float *knorm = smalloc((u64)idx_dim * sizeof(float));
+    float *mean  = smalloc((u64)idx_dim * sizeof(float));
+    u32 heap_cap = top_k / ratio;
+    if (heap_cap == 0) {
+        sfree(knorm); sfree(mean);
+        return false;
+    }
+    float *heap_val = smalloc((u64)heap_cap * sizeof(float));
+    u32   *heap_idx = smalloc((u64)heap_cap * sizeof(u32));
+    u32   *sel_pos  = smalloc((u64)(top_k + ratio + 1) * sizeof(u32));
+    bool ok = false;
+    if (!knorm || !mean || !heap_val || !heap_idx || !sel_pos) goto done;
+    tensor_get_f32_batch(t_knorm, 0, idx_dim, knorm);
+
+    /* Cache raw indexer keys for this chunk. */
+    for (u32 i = 0; i < n_tok; i++) {
+        memcpy(kcache + (u64)(pos0 + i) * idx_dim,
+               ikr + (u64)(base + i) * idx_dim,
+               (size_t)idx_dim * sizeof(float));
+    }
+
+    /* Pool any blocks completed inside this chunk. */
+    for (u32 i = 0; i < n_tok; i++) {
+        u32 pos = pos0 + i;
+        if ((pos + 1) % ratio != 0) continue;
+        u32 block = (pos + 1) / ratio - 1;
+        u64 start = (u64)block * ratio;
+        for (u32 d = 0; d < idx_dim; d++) {
+            float sum = 0.0f;
+            for (u32 j = 0; j < ratio; j++)
+                sum += kcache[(start + j) * idx_dim + d];
+            mean[d] = sum / (float)ratio;
+        }
+        qsa_norm_rope(mean, knorm, idx_dim, rope_dim, (u32)start, theta);
+        memcpy(pcache + (u64)block * idx_dim, mean,
+               (size_t)idx_dim * sizeof(float));
+    }
+
+    float *dst = c->dst;
+    float inv_idx = 1.0f / sqrtf((float)idx_dim);
+
+    for (u32 p = 0; p < n_tok; p++) {
+        u32 qpos = pos0 + p;
+        const float *qrow = q + (u64)(base + p) * q_dim;
+        const float *iqrow = iq + (u64)(base + p) * (u64)idx_nh * idx_dim;
+        float *drow = dst + (u64)p * q_dim;
+        memset(drow, 0, (size_t)q_dim * sizeof(float));
+
+        u32 complete = (qpos + 1) / ratio;
+        u32 heap_n = 0;
+        for (u32 b = 0; b < complete; b++) {
+            const float *pool = pcache + (u64)b * idx_dim;
+            float score = 0.0f;
+            for (u32 h = 0; h < idx_nh; h++) {
+                const float *qh = iqrow + (u64)h * idx_dim;
+                float dot = 0.0f;
+                for (u32 d = 0; d < idx_dim; d++) dot += qh[d] * pool[d];
+                if (dot > 0.0f) score += dot;
+            }
+            score *= inv_idx;
+            qsa_heap_add(heap_val, heap_idx, &heap_n, heap_cap, score, b);
+        }
+
+        u32 n_sel = 0;
+        u32 sel_cap = top_k + ratio + 1;
+        for (u32 j = 0; j < heap_n; j++) {
+            u64 start = (u64)heap_idx[j] * ratio;
+            for (u32 j2 = 0; j2 < ratio; j2++) {
+                if (n_sel >= sel_cap) goto done;
+                sel_pos[n_sel++] = (u32)(start + j2);
+            }
+        }
+        u32 tail_start = complete * ratio;
+        for (u32 pk = tail_start; pk <= qpos; pk++) {
+            if (n_sel >= sel_cap) goto done;
+            sel_pos[n_sel++] = pk;
+        }
+        if (n_sel == 0) sel_pos[n_sel++] = qpos;
+
+        for (u32 h = 0; h < n_head; h++) {
+            const float *qh = qrow + (u64)h * hd;
+            u32 kv_h = h / gqa;
+            const float *kh_base = akc->k + (u64)kv_h * hs;
+            const float *vh_base = akc->v + (u64)kv_h * hs;
+            float *oh = drow + (u64)h * hd;
+
+            for (u32 t = 0; t < n_sel; t++) {
+                u32 pk = sel_pos[t];
+                u32 slot = slots ? slots[pk] : pk;
+                if (slot >= akc->cap) goto done;
+                const float *kr = kh_base + (u64)slot * khd;
+                float sum = 0.0f;
+                for (u32 d = 0; d < khd; d++) sum += qh[d] * kr[d];
+                c->scr[t] = sum * c->scale;
+            }
+            softmax(c->scr, n_sel);
+
+            for (u32 t = 0; t < n_sel; t++) {
+                u32 pk = sel_pos[t];
+                u32 slot = slots ? slots[pk] : pk;
+                const float *vr = vh_base + (u64)slot * khd;
+                float w = c->scr[t];
+                for (u32 d = 0; d < khd; d++) oh[d] += w * vr[d];
+            }
+        }
+    }
+    ok = true;
+
+done:
+    sfree(knorm);
+    sfree(mean);
+    sfree(heap_val);
+    sfree(heap_idx);
+    sfree(sel_pos);
+    return ok;
+}
+
+bool cpu_op_qsa_attn(OpCtx *c) {
+    return op_qsa_attn(c);
+}
+
 static bool op_attn(OpCtx *c) {
     /* Write the batch's K/V into the plan's cache at positions
      * pos..pos+n-1, then attend causally over the cached keys (rows
@@ -979,6 +1642,9 @@ static bool op_attn(OpCtx *c) {
     float *qd  = op_src(c, 0);
     float *kd  = op_src(c, 1);
     float *vd  = op_src(c, 2);
+    float *mask = c->node->src[3] ? op_src(c, 3) : NULL;
+    u32 mask_sw = mask ? node_width(c->node->src[3], c->cfg) : 0;
+    if (mask && mask_sw == 0) return false;
     u32 n_head = c->cfg->n_head;
     u32 n_kv   = c->cfg->n_kv_head;
     u32 hd     = c->cfg->head_dim;
@@ -1040,6 +1706,18 @@ static bool op_attn(OpCtx *c) {
                 for (u32 t = 0; t < n_vis; t++)
                     c->scr[t] *= c->scale;
             }
+            if (mask) {
+                const float *mr = mask + (u64)qi * mask_sw;
+                if (mask_sw >= n_keys) {
+                    for (u32 t = 0; t < n_vis; t++)
+                        c->scr[t] += mr[start + t];
+                } else if (mask_sw >= n_vis) {
+                    for (u32 t = 0; t < n_vis; t++)
+                        c->scr[t] += mr[t];
+                } else {
+                    return false;
+                }
+            }
             softmax(c->scr, n_vis);
 
             float *oh = c->dst + (u64)qi * c->q_dim + (u64)h * hd;
@@ -1086,14 +1764,26 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_SCALE:          return op_scale(c);
         case OP_SOFTCAP:        return op_softcap(c);
         case OP_SOFTMAX:        return op_softmax(c);
+        case OP_SIGMOID:        return op_sigmoid(c);
+        case OP_SIGNED_SQRT:    return op_signed_sqrt(c);
+        case OP_RMS_NORM_GROUPS:return op_rms_norm_groups(c);
+        case OP_GROUP_REDUCE:   return op_group_reduce(c);
+        case OP_BROADCAST_MUL:  return op_broadcast_mul(c);
+        case OP_TOPK:           return op_topk(c);
+        case OP_GATHER_ROWS:    return op_gather_rows(c);
+        case OP_BMM:            return op_bmm(c);
+        case OP_WEIGHTED_SUM:   return op_weighted_sum(c);
+        case OP_NARROW:         return op_narrow(c);
         case OP_ROPE_NEOX:      return op_rope_neox(c);
         case OP_ROPE_NORM:      return op_rope_norm(c);
         case OP_SIGMOID_GATE:   return op_sigmoid_gate(c);
         case OP_SSM_CONV:       return op_ssm_conv(c);
+        case OP_SSM_CONV_PLE: return op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return op_ssm_delta(c);
         case OP_MAMBA2_CONV:    return op_mamba2_conv(c);
         case OP_MAMBA2_SCAN:    return op_mamba2_scan(c);
         case OP_ATTN:           return op_attn(c);
+        case OP_QSA_ATTN:       return op_qsa_attn(c);
         case OP_L2_NORM:        return ink_op_l2_norm(c);
         case OP_RMS_NORM_VEC_NW:return ink_op_rms_norm_vec_nw(c);
         case OP_CONCAT:         return ink_op_concat(c);
@@ -1102,6 +1792,7 @@ bool cpu_graph_op(OpCtx *c) {
         case OP_MIX:            return ink_op_mix(c);
         case OP_CTRL:           return ink_op_ctrl(c);
         case OP_MOE:            return ink_op_moe(c);
+        case OP_MOE_SWIGLU:     return cpu_op_moe_swiglu(c);
         case OP_SIGMOID_MUL:    return ink_op_sigmoid_mul(c);
         /* OP_INPUT has nothing to compute; OP_H2D / OP_D2H stay with
          * the executor. */

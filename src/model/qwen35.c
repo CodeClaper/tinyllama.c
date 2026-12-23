@@ -116,22 +116,9 @@ static bool qwen35_init(Session *s) {
     ws->hb  = scalloc((u64)ws->ffn_hidden, sizeof(float));
     ws->hb2 = scalloc((u64)ws->ffn_hidden, sizeof(float));
 
-    /* Read rope theta from metadata (default 1e6 for Qwen2).
-     * Try arch_name prefix first, then generic "qwen3" prefix. */
-    ws->rope_theta = 1000000.0f;
-    {
-        float tmp = 0.0f;
-        const char *pfx = s->en->model->arch_name[0]
-                          ? s->en->model->arch_name : "qwen3";
-        char k[96];
-        if (snprintf(k, sizeof(k), "%s.rope.freq_base", pfx) > 0
-            && model_get_f32(s->en->model, k, &tmp))
-            ws->rope_theta = tmp;
-        else if (strcmp(pfx, "qwen3") != 0
-                 && snprintf(k, sizeof(k), "qwen3.rope.freq_base") > 0
-                 && model_get_f32(s->en->model, k, &tmp))
-            ws->rope_theta = tmp;
-    }
+    /* Read rope theta from metadata. */
+    ws->rope_theta = DEFAULT_ROPE_THETA;
+    (void)model_get_arch_f32(s->en->model, "rope.freq_base", &ws->rope_theta);
 
     /* ---- SSM (Gated DeltaNet) geometry ----
      * Metadata first; tensor shapes fill in whatever is missing.  Note
@@ -141,30 +128,17 @@ static bool qwen35_init(Session *s) {
     ws->ssm_head_k   = 128;
     ws->ssm_n_k      = 16;
     ws->conv_kernel  = 4;
-    i32 n_v_i = 0, inner_i = 0;
-    {
-        const char *pfx = s->en->model->arch_name[0]
-                          ? s->en->model->arch_name : "qwen3";
-        i32 v32 = 0;
-        #define TRY_SSM_I32(suffix, field) do {                         \
-            char _k[96];                                                \
-            int _n = snprintf(_k, sizeof(_k), "%s.ssm.%s", pfx, suffix);\
-            if (_n > 0 && (size_t)_n < sizeof(_k)                       \
-                && model_get_i32(s->en->model, _k, &v32))               \
-                field = (i32)v32;                                       \
-            else if (strcmp(pfx, "qwen3") != 0                          \
-                     && snprintf(_k, sizeof(_k), "qwen3.ssm.%s",        \
-                                 suffix) > 0                            \
-                     && model_get_i32(s->en->model, _k, &v32))          \
-                field = (i32)v32;                                       \
-        } while(0)
-        TRY_SSM_I32("state_size",      ws->ssm_head_k);
-        TRY_SSM_I32("group_count",     ws->ssm_n_k);
-        TRY_SSM_I32("conv_kernel",     ws->conv_kernel);
-        TRY_SSM_I32("time_step_rank",  n_v_i);
-        TRY_SSM_I32("inner_size",      inner_i);
-        #undef TRY_SSM_I32
-    }
+    i32 n_v_i = 0, inner_i = 0, meta_v = 0;
+    if (model_get_arch_i32(s->en->model, "ssm.state_size", &meta_v))
+        ws->ssm_head_k = (u32)meta_v;
+    if (model_get_arch_i32(s->en->model, "ssm.group_count", &meta_v))
+        ws->ssm_n_k = (u32)meta_v;
+    if (model_get_arch_i32(s->en->model, "ssm.conv_kernel", &meta_v))
+        ws->conv_kernel = (u32)meta_v;
+    if (model_get_arch_i32(s->en->model, "ssm.time_step_rank", &meta_v))
+        n_v_i = meta_v;
+    if (model_get_arch_i32(s->en->model, "ssm.inner_size", &meta_v))
+        inner_i = meta_v;
 
     /* Fall back to tensor shapes when metadata is missing: alpha/beta are
      * [n_v, n_embd], ssm_out is [n_embd, val_dim] and conv1d is

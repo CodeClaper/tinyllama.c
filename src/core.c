@@ -141,6 +141,15 @@ void tensor_get_f32_batch(TensorInfo *ti, u64 i0, u64 nb, float *out) {
     gguf_dequant_batch(ti, i0, nb, out);
 }
 
+/* Return the other dimension of a 2-D tensor when one equals `known`. */
+u32 tensor_other_dim(TensorInfo *ti, u32 known) {
+    if (!ti || ti->ndim < 2) return 0;
+    u64 d0 = (u64)ti->dim[0], d1 = (u64)ti->dim[1];
+    if (d0 == known) return d1 > UINT32_MAX ? 0 : (u32)d1;
+    if (d1 == known) return d0 > UINT32_MAX ? 0 : (u32)d0;
+    return 0;
+}
+
 /* Byte cursor over the mmap'd model file: sequential, bounds-checked
  * reader.  base = mapped bytes, size = file size, post = current
  * read offset, error = first failure message (empty until an error). */
@@ -348,6 +357,7 @@ static const char *arch_key_prefix(ModelArch arch) {
         case ARCH_LLAMA:     return "llama";
         case ARCH_QWEN2:     return "qwen2";
         case ARCH_QWEN3:     return "qwen3";
+        case ARCH_QWEN4EXP:  return "qwen4";
         case ARCH_DEEPSEEK:  return "deepseek2";
         case ARCH_FALCON:    return "falcon";
         case ARCH_FALCON_H1: return "falcon-h1";
@@ -503,12 +513,127 @@ bool model_get_i32_at(Model *m, const char *key, u32 idx, i32 *out) {
     return false;
 }
 
+/* Read one element of an integer array metadata value as u64
+ * (u8/i8/u16/i16/u32/i32/u64/i64/bool).  Used for 64-bit PLE tables. */
+bool model_get_u64_at(Model *m, const char *key, u32 idx, u64 *out) {
+    ArrayRef a;
+    if (!model_get_array(m, (char *)key, &a)) return false;
+    if (idx >= a.len) return false;
+
+    Cursor c = cursor_at(m->map, m->size, a.data_pos);
+    for (u32 i = 0; i <= idx; i++) {
+        u64 v;
+        switch (a.type) {
+            case GGUF_VALUE_UINT8:
+            case GGUF_VALUE_BOOL: {
+                u8 x;
+                if (!cursor_read(&c, &x, 1)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT8: {
+                i8 x;
+                if (!cursor_read(&c, &x, 1)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT16: {
+                u16 x;
+                if (!cursor_read(&c, &x, 2)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT16: {
+                i16 x;
+                if (!cursor_read(&c, &x, 2)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT32: {
+                u32 x;
+                if (!cursor_read(&c, &x, 4)) return false;
+                v = x;
+                break;
+            }
+            case GGUF_VALUE_INT32: {
+                i32 x;
+                if (!cursor_i32(&c, &x)) return false;
+                v = (u64)(i64)x;
+                break;
+            }
+            case GGUF_VALUE_UINT64:
+            case GGUF_VALUE_INT64: {
+                u64 x;
+                if (!cursor_read(&c, &x, 8)) return false;
+                v = x;
+                break;
+            }
+            default:
+                return false;
+        }
+        if (i == idx) { *out = v; return true; }
+    }
+    return false;
+}
+
 /* Read an f32-typed metadata value. */
 bool model_get_f32(Model *m, const char *key, float *out) {
     KV *kv = model_find_kv(m, (char *)key);
     if (!kv || kv->type != GGUF_VALUE_FLOAT32) return false;
     Cursor c = cursor_at(m->map, m->size, kv->value_pos);
     return cursor_float(&c, out);
+}
+
+/* Build the candidate keys for an arch-prefixed metadata suffix. */
+static int model_arch_keys(Model *m, const char *suffix, char keys[2][160]) {
+    int n = 0;
+    const char *gpfx = arch_key_prefix(m->arch);
+    const char *pfx  = m->arch_name[0] ? m->arch_name : gpfx;
+    int len = snprintf(keys[n], 160, "%s.%s", pfx, suffix);
+    if (len > 0 && len < 160) n++;
+    if (strcmp(pfx, gpfx) != 0) {
+        len = snprintf(keys[n], 160, "%s.%s", gpfx, suffix);
+        if (len > 0 && len < 160) n++;
+    }
+    return n;
+}
+
+bool model_get_arch_i32(Model *m, const char *suffix, i32 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_i32(m, keys[i], out)) return true;
+    return false;
+}
+
+bool model_get_arch_i32_at(Model *m, const char *suffix, u32 idx, i32 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_i32_at(m, keys[i], idx, out)) return true;
+    return false;
+}
+
+bool model_get_arch_u64_at(Model *m, const char *suffix, u32 idx, u64 *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_u64_at(m, keys[i], idx, out)) return true;
+    return false;
+}
+
+bool model_get_arch_f32(Model *m, const char *suffix, float *out) {
+    char keys[2][160];
+    int n = model_arch_keys(m, suffix, keys);
+    for (int i = 0; i < n; i++)
+        if (model_get_f32(m, keys[i], out)) return true;
+    return false;
+}
+
+u32 model_get_arch_u32(Model *m, const char *suffix, u32 def) {
+    i32 v;
+    if (model_get_arch_i32(m, suffix, &v) && v > 0) return (u32)v;
+    return def;
 }
 
 /* Detect the architecture from "general.architecture" and remember
@@ -523,6 +648,7 @@ static ModelArch model_detect_arch(Model *m) {
     if (key_streq(arch_name, "llama"))     return ARCH_LLAMA;
     if (key_streq(arch_name, "qwen2"))     return ARCH_QWEN2;
     if (key_streq(arch_name, "qwen35"))    return ARCH_QWEN3;
+    if (key_streq(arch_name, "qwen4exp"))  return ARCH_QWEN4EXP;
     if (key_streq(arch_name, "deepseek2")) return ARCH_DEEPSEEK;
     if (key_streq(arch_name, "falcon"))    return ARCH_FALCON;
     if (key_streq(arch_name, "falcon-h1")) return ARCH_FALCON_H1;
@@ -534,9 +660,9 @@ static ModelArch model_detect_arch(Model *m) {
 }
 
 /* Find a tensor by name, or NULL. */
-static TensorInfo *model_find_tensor(Model *m, char *name) {
+TensorInfo *model_find_tensor(Model *m, const char *name) {
     for (u64 i = 0; i < m->n_tensor; i++) {
-        if (key_streq(m->tensor[i].key, name))
+        if (key_streq(m->tensor[i].key, (char *)name))
             return &m->tensor[i];
     }
     return NULL;
@@ -576,7 +702,7 @@ KV *kv_load(Model *m, Cursor *c) {
             v->type == GGUF_VALUE_UINT32
         ) {
             u32 alignment;
-            Cursor tmp = cursor_at(m->map, m->size, kv->value_pos);
+            Cursor tmp = cursor_at(c->base, c->size, v->value_pos);
             if (cursor_u32(&tmp, &alignment) && alignment != 0) m->alignment = alignment;
         }
         
@@ -1054,6 +1180,15 @@ static const TensorMapEntry qwen2_tensor_map[] = {
     {TENSOR_OUTPUT_NORM, "output_norm.weight",  true},
 };
 
+static const TensorMapEntry qwen4exp_tensor_map[] = {
+    {TENSOR_TOKEN_EMBD,      "token_embd.weight",     true},
+    {TENSOR_OUTPUT,          "output.weight",         false},
+    {TENSOR_OUTPUT_HC_BASE,  "output_hc_down.weight", true},
+    {TENSOR_OUTPUT_HC_FN,    "output_hc_norm.weight", true},
+    {TENSOR_OUTPUT_HC_SCALE, "output_hc_up.weight",   true},
+    {TENSOR_PER_LAYER_TOKEN_EMBD, "per_layer_token_embd.weight", false},
+};
+
 static const TensorMapEntry deepseek_tensor_map[] = {
     {TENSOR_TOKEN_EMBD,       "token_embd.weight",         true},
     {TENSOR_OUTPUT,           "output.weight",             true},
@@ -1186,6 +1321,52 @@ static const LayerTensorMap falcon_h1_layer_map[] = {
     {TENSOR_SSM_OUT,         "ssm_out",               true},
 };
 
+static const LayerTensorMap qwen4exp_layer_map[] = {
+    {TENSOR_ATTN_Q,                "attn_q",                false},
+    {TENSOR_ATTN_K,                "attn_k",                false},
+    {TENSOR_ATTN_V,                "attn_v",                false},
+    {TENSOR_ATTN_OUT,              "attn_output",           false},
+    {TENSOR_ATTN_Q_NORM,           "attn_q_norm",           false},
+    {TENSOR_ATTN_K_NORM,           "attn_k_norm",           false},
+    {TENSOR_ATTN_QKV_GATE,         "attn_qkv_gate",         false},
+    {TENSOR_SSM_BETA_ALPHA,        "ssm_beta_alpha",        false},
+    {TENSOR_SSM_CONV1D,            "ssm_conv1d",            false},
+    {TENSOR_SSM_A,                 "ssm_a",                 false},
+    {TENSOR_SSM_DT_BIAS,           "ssm_dt.bias",           false},
+    {TENSOR_SSM_NORM,              "ssm_norm",              false},
+    {TENSOR_SSM_OUT,               "ssm_out",               false},
+    {TENSOR_HC_ATTN_NORM,          "hc_attn_norm",          false},
+    {TENSOR_HC_ATTN_DOWN_INJECT,   "hc_attn_down_inject",   false},
+    {TENSOR_HC_ATTN_UP,            "hc_attn_up",            false},
+    {TENSOR_HC_FFN_NORM,           "hc_ffn_norm",           false},
+    {TENSOR_HC_FFN_DOWN_INJECT,    "hc_ffn_down_inject",    false},
+    {TENSOR_HC_FFN_UP,             "hc_ffn_up",             false},
+    {TENSOR_FFN_GATE_INP,          "ffn_gate_inp",          false},
+    {TENSOR_FFN_GATE_INP_SHEXP,    "ffn_gate_inp_shexp",    false},
+    {TENSOR_FFN_GATE_EXPS,         "ffn_gate_exps",         false},
+    {TENSOR_FFN_UP_EXPS,           "ffn_up_exps",           false},
+    {TENSOR_FFN_DOWN_EXPS,         "ffn_down_exps",         false},
+    {TENSOR_FFN_GATE_SHEXP,        "ffn_gate_shexp",        false},
+    {TENSOR_FFN_UP_SHEXP,          "ffn_up_shexp",          false},
+    {TENSOR_FFN_DOWN_SHEXP,        "ffn_down_shexp",        false},
+    {TENSOR_INDEXER_Q_PROJ,        "indexer.q_proj",        false},
+    {TENSOR_INDEXER_K_PROJ,        "indexer.k_proj",        false},
+    {TENSOR_INDEXER_Q_NORM,        "indexer.q_norm",        false},
+    {TENSOR_INDEXER_K_NORM,        "indexer.k_norm",        false},
+    {TENSOR_PLE_KEY,               "ple_key",               false},
+    {TENSOR_PLE_VALUE,             "ple_value",             false},
+    {TENSOR_PLE_CONV1D,            "ple_conv1d",            false},
+    {TENSOR_PLE_NORM_KEY,          "ple_norm_key",          false},
+    {TENSOR_PLE_NORM_QUERY,        "ple_norm_query",        false},
+    {TENSOR_PLE_NORM_CONV,         "ple_norm_conv",         false},
+    {TENSOR_NEXTN_EH_PROJ,         "nextn.eh_proj",         false},
+    {TENSOR_NEXTN_ENORM,           "nextn.enorm",           false},
+    {TENSOR_NEXTN_HNORM,           "nextn.hnorm",           false},
+    {TENSOR_NEXTN_HC_HEAD_DOWN,    "nextn.hc_head_down",    false},
+    {TENSOR_NEXTN_HC_HEAD_NORM,    "nextn.hc_head_norm",    false},
+    {TENSOR_NEXTN_HC_HEAD_UP,      "nextn.hc_head_up",      false},
+};
+
 static const LayerTensorMap unknown_layer_map[] = {
     {TENSOR_ATTN_NORM,  "attn_norm",    false},
     {TENSOR_ATTN_Q,     "attn_q",       false},
@@ -1208,6 +1389,7 @@ static const TensorMapEntry *arch_tensor_map(ModelArch arch, int *count) {
         {ARCH_LLAMA,    llama_tensor_map,    ARR_LEN(llama_tensor_map)},
         {ARCH_QWEN2,    qwen2_tensor_map,    ARR_LEN(qwen2_tensor_map)},
         {ARCH_QWEN3,    qwen2_tensor_map,    ARR_LEN(qwen2_tensor_map)},
+        {ARCH_QWEN4EXP, qwen4exp_tensor_map, ARR_LEN(qwen4exp_tensor_map)},
         {ARCH_DEEPSEEK, deepseek_tensor_map, ARR_LEN(deepseek_tensor_map)},
         {ARCH_FALCON_H1, falcon_h1_tensor_map, ARR_LEN(falcon_h1_tensor_map)},
         {ARCH_GEMMA3,   gemma3_tensor_map,   ARR_LEN(gemma3_tensor_map)},
@@ -1235,6 +1417,7 @@ static const LayerTensorMap *arch_layer_map(ModelArch arch, int *count) {
         {ARCH_LLAMA,    llama_layer_map,     ARR_LEN(llama_layer_map)},
         {ARCH_QWEN2,    qwen2_layer_map,     ARR_LEN(qwen2_layer_map)},
         {ARCH_QWEN3,    qwen2_layer_map,     ARR_LEN(qwen2_layer_map)},
+        {ARCH_QWEN4EXP, qwen4exp_layer_map,  ARR_LEN(qwen4exp_layer_map)},
         {ARCH_DEEPSEEK, deepseek_layer_map,  ARR_LEN(deepseek_layer_map)},
         {ARCH_FALCON_H1, falcon_h1_layer_map, ARR_LEN(falcon_h1_layer_map)},
         {ARCH_GEMMA3,   gemma3_layer_map,    ARR_LEN(gemma3_layer_map)},
@@ -1352,24 +1535,162 @@ static bool model_get_int(Model *m, const char *key, i64 *out) {
     return true;
 }
 
+/* Split-GGUF helpers.  A split model stores its shards as separate GGUF
+ * files named "...-00001-of-0000N.gguf", each with its own header,
+ * metadata, tensor descriptors and mmap'd payload.  We keep every shard
+ * mapped and merge the tensor descriptors, resolving each tensor's data
+ * pointer into the shard that owns it. */
+
+#define MODEL_PATH_MAX 4096
+
+typedef struct {
+    char prefix[MODEL_PATH_MAX];
+    char tail[16];
+    int index_width;
+    int total_width;
+    u64 index;
+    u64 total;
+} SplitPath;
+
+typedef struct {
+    u32 version;
+    KV *kv;
+    u64 n_kv;
+    TensorInfo *tensor;
+    u64 n_tensor;
+    u64 alignment;
+} ParsedShard;
+
+static bool split_path_parse(const char *path, SplitPath *sp) {
+    size_t len = strlen(path);
+    if (len == 0 || len >= MODEL_PATH_MAX) return false;
+
+    size_t of = len;
+    for (size_t i = len; i >= 4; i--) {
+        if (memcmp(path + i - 4, "-of-", 4) == 0) { of = i - 4; break; }
+    }
+    if (of == len) return false;
+
+    size_t d0 = of;
+    while (d0 > 0 && path[d0 - 1] >= '0' && path[d0 - 1] <= '9') d0--;
+    if (d0 == of || d0 == 0 || path[d0 - 1] != '-') return false;
+    int index_width = (int)(of - d0);
+
+    size_t t0 = of + 4;
+    size_t t1 = t0;
+    while (t1 < len && path[t1] >= '0' && path[t1] <= '9') t1++;
+    if (t1 == t0) return false;
+    int total_width = (int)(t1 - t0);
+
+    if (len - t1 != 5 || memcmp(path + t1, ".gguf", 5) != 0) return false;
+    if (index_width >= 32 || total_width >= 32 ||
+        d0 >= sizeof(sp->prefix)) return false;
+
+    char buf[32];
+    memcpy(buf, path + d0, (size_t)index_width);
+    buf[index_width] = '\0';
+    char *end = NULL;
+    unsigned long long index = strtoull(buf, &end, 10);
+    if (!end || *end) return false;
+
+    memcpy(buf, path + t0, (size_t)total_width);
+    buf[total_width] = '\0';
+    end = NULL;
+    unsigned long long total = strtoull(buf, &end, 10);
+    if (!end || *end || total == 0 || index == 0 || index > total) return false;
+
+    memcpy(sp->prefix, path, d0);
+    sp->prefix[d0] = '\0';
+    memcpy(sp->tail, path + t1, len - t1 + 1);
+    sp->index_width = index_width;
+    sp->total_width = total_width;
+    sp->index = (u64)index;
+    sp->total = (u64)total;
+    return true;
+}
+
+static void split_path_build(const SplitPath *sp, u64 index,
+                             char *out, size_t outsz) {
+    int n = snprintf(out, outsz, "%s%0*llu-of-%0*llu%s",
+                     sp->prefix, sp->index_width, (unsigned long long)index,
+                     sp->total_width, (unsigned long long)sp->total, sp->tail);
+    if (n < 0 || (size_t)n >= outsz)
+        slog(ERROR, "Split model shard path is too long");
+}
+
+static ModelShard shard_open(const char *path) {
+    ModelShard s;
+    memset(&s, 0, sizeof(s));
+    s.fd = open(path, O_RDONLY);
+    if (s.fd == -1) slog_errno("Cannot open model, which path: %s", path);
+
+    struct stat st;
+    if (fstat(s.fd, &st) == -1) slog_errno("Cannot stat model");
+    if (st.st_size < 32) slog(ERROR, "Model file is too small to be GGUF.");
+    s.size = (u64)st.st_size;
+    s.map = mmap(NULL, s.size, PROT_READ, MAP_SHARED, s.fd, 0);
+    if (s.map == MAP_FAILED) slog_errno("Cannot mmap model");
+    return s;
+}
+
+/* Parse one GGUF shard, validate its tensor payload bounds and resolve
+ * every tensor's data pointer into that shard's mmap. */
+static void shard_parse(ModelShard *s, const char *path, ParsedShard *out) {
+    Model tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.map = s->map;
+    tmp.size = s->size;
+
+    Cursor c = cursor_at(s->map, s->size, 0);
+    u32 magic;
+    if (!cursor_u32(&c, &magic)) slog(ERROR, c.error);
+    if (magic != GGUF_MAGIC) slog(ERROR, "Model is not a GGUF file");
+    if (!cursor_u32(&c, &tmp.version)) slog(ERROR, c.error);
+    if (tmp.version != GGUF_VALID_VERSION) slog(ERROR, "Only GGUF v3 is supported.");
+    if (!cursor_u64(&c, &tmp.n_tensor)) slog(ERROR, c.error);
+    if (!cursor_u64(&c, &tmp.n_kv)) slog(ERROR, c.error);
+
+    tmp.kv = kv_load(&tmp, &c);
+    tmp.tensor = tensor_load(&tmp, &c);
+
+    u64 data_base = c.post;
+    if (data_base % tmp.alignment)
+        data_base += tmp.alignment - (data_base % tmp.alignment);
+
+    for (u64 i = 0; i < tmp.n_tensor; i++) {
+        TensorInfo *t = &tmp.tensor[i];
+        if (data_base > s->size || t->offset > s->size - data_base ||
+            t->bytes > s->size - data_base - t->offset)
+            slog(ERROR, "Incomplete model: tensor %s in %s exceeds shard size %" PRIu64 ".",
+                 get_key_name(t->key), path, s->size);
+        t->offset += data_base;
+        t->data = s->map + t->offset;
+    }
+
+    out->version = tmp.version;
+    out->kv = tmp.kv;
+    out->n_kv = tmp.n_kv;
+    out->tensor = tmp.tensor;
+    out->n_tensor = tmp.n_tensor;
+    out->alignment = tmp.alignment;
+}
+
 /* Verify that the loaded model is a complete, self-contained GGUF:
- *   1. split-shard metadata  — a file with split.count > 1 is one piece
- *      of a multi-file model and cannot be used on its own;
+ *   1. split-shard metadata  — if the base claims split.count > 1, all
+ *      shards must have been loaded;
  *   2. required tensors      — every tensor the architecture marks as
  *      required must be present, both top-level and per-layer;
  *   3. payload bounds        — every tensor's data must lie entirely
- *      inside the mapped file (catches truncated files).
+ *      inside its owning shard (catches truncated files).
  * Any violation is fatal: slog(ERROR) prints and exits the process. */
 static void model_completeness_check(Model *m) {
     /* ---- 1. Split-model shard check ---- */
-    i64 split_no = -1, split_count = 0;
-    model_get_int(m, "split.no", &split_no);
-    if (model_get_int(m, "split.count", &split_count) && split_count > 1)
-        slog(ERROR, "Incomplete model: this file is shard %d of %d "
-             "(split.count=%d); a split GGUF needs all %d parts to form a "
-             "complete model.",
-             (int)(split_no + 1), (int)split_count, (int)split_count,
-             (int)split_count);
+    i64 split_count = 0;
+    if (model_get_int(m, "split.count", &split_count) && split_count > 1 &&
+        m->n_shard != (u64)split_count)
+        slog(ERROR, "Incomplete model: split.count=%d but %" PRIu64
+             " shards are loaded.",
+             (int)split_count, m->n_shard);
 
     /* ---- 2. Required tensors ---- */
     int map_count = 0;
@@ -1411,60 +1732,137 @@ static void model_completeness_check(Model *m) {
     /* ---- 3. Tensor payload bounds ---- */
     for (u64 i = 0; i < m->n_tensor; i++) {
         TensorInfo *t = &m->tensor[i];
-        if (t->offset > m->size || t->bytes > m->size - t->offset)
+        if (t->shard >= m->n_shard)
+            slog(ERROR, "Incomplete model: tensor %s refers to missing shard %u.",
+                 get_key_name(t->key), t->shard);
+        ModelShard *s = &m->shards[t->shard];
+        if (t->offset > s->size || t->bytes > s->size - t->offset)
             slog(ERROR, "Incomplete model: tensor %s (offset=%" PRIu64
-                 ", bytes=%" PRIu64 ") exceeds file size %" PRIu64 ".",
-                 get_key_name(t->key), t->offset, t->bytes, m->size);
+                 ", bytes=%" PRIu64 ") exceeds shard %u size %" PRIu64 ".",
+                 get_key_name(t->key), t->offset, t->bytes, t->shard, s->size);
     }
 }
 
-/* Load a GGUF v3 model: open + mmap the file, then parse the header,
- * KV and tensor-info sections, and detect the architecture. */
+/* Load a GGUF v3 model: open + mmap the first (or only) shard, detect a
+ * split model, mmap all sibling shards, merge their tensor descriptors
+ * and detect the architecture. */
 Model *model_load(const char *path) {
-    Model *m;
-    int fd;
-    struct stat st;
-    void *map;
+    Model *m = smalloc(sizeof(*m));
+    m->fd = -1;
 
-    m = smalloc(sizeof(Model));
-    fd = open(path, O_RDONLY);
-    if (fd == -1) slog_errno("Cannot open model, which path: %s", path);
-    if (fstat(fd, &st) == -1) slog_errno("Cannot stat model");
-    if (st.st_size < 32) slog(ERROR, "Model file is too small to be GGUF.");
-    map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) slog_errno("Cannot mmap model");
+    ModelShard probe = shard_open(path);
+    ParsedShard p;
+    shard_parse(&probe, path, &p);
 
-    m->fd = fd;
-    m->size = (u64)st.st_size;
-    m->map = map;
+    Model pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.map = probe.map;
+    pm.size = probe.size;
+    pm.kv = p.kv;
+    pm.n_kv = p.n_kv;
 
-    Cursor c = cursor_at(m->map, m->size, 0);
-    u32 magic;
-    if (!cursor_u32(&c, &magic)) slog(ERROR, c.error);
-    if (magic != GGUF_MAGIC) slog(ERROR, "Model is not a GGUF file");
-    if (!cursor_u32(&c, &m->version)) slog(ERROR, c.error);
-    if (m->version != GGUF_VALID_VERSION) slog(ERROR, "Only GGUF v3 is supported.");
-    if (!cursor_u64(&c, &m->n_tensor)) slog(ERROR, c.error);
-    if (!cursor_u64(&c, &m->n_kv)) slog(ERROR, c.error);
+    i64 split_no = -1, split_count = 0;
+    model_get_int(&pm, "split.no", &split_no);
+    bool has_split_count = model_get_int(&pm, "split.count", &split_count);
 
-    m->kv = kv_load(m, &c);
-    m->tensor = tensor_load(m, &c);
+    if (!has_split_count || split_count <= 1) {
+        m->shards = smalloc(sizeof(*m->shards));
+        m->shards[0] = probe;
+        m->n_shard = 1;
+        m->fd = probe.fd;
+        m->map = probe.map;
+        m->size = probe.size;
+        m->version = p.version;
+        m->n_kv = p.n_kv;
+        m->n_tensor = p.n_tensor;
+        m->alignment = p.alignment;
+        m->kv = p.kv;
+        m->tensor = p.tensor;
+        for (u64 i = 0; i < m->n_tensor; i++) m->tensor[i].shard = 0;
 
-    /* GGUF stores tensor offsets relative to the start of the tensor
-     * data section (not absolute file offsets).  The data section begins
-     * at the next alignment boundary after the tensor-info entries. */
-    u64 data_base = c.post;
-    if (data_base % m->alignment)
-        data_base += m->alignment - (data_base % m->alignment);
+        m->arch = model_detect_arch(m);
+        model_completeness_check(m);
+        return m;
+    }
+
+    if (split_count > 4096)
+        slog(ERROR, "Unsupported split.count=%d", (int)split_count);
+
+    SplitPath sp;
+    if (!split_path_parse(path, &sp) || sp.total != (u64)split_count)
+        slog(ERROR, "Split model needs %d parts, but filename '%s' does not "
+             "encode a matching -00001-of-%05d.gguf shard sequence.",
+             (int)split_count, path, (int)split_count);
+
+    /* Re-open every shard in order; shard 0 supplies all metadata. */
+    munmap(probe.map, probe.size);
+    close(probe.fd);
+    sfree(p.kv);
+    sfree(p.tensor);
+
+    m->shards = smalloc((size_t)split_count * sizeof(*m->shards));
+    m->n_shard = (u64)split_count;
+    m->n_tensor = 0;
+    m->tensor = NULL;
+
+    for (u64 i = 0; i < m->n_shard; i++) {
+        char shard_path[MODEL_PATH_MAX];
+        split_path_build(&sp, i + 1, shard_path, sizeof(shard_path));
+
+        ModelShard s = shard_open(shard_path);
+        ParsedShard parsed;
+        shard_parse(&s, shard_path, &parsed);
+
+        Model sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.map = s.map;
+        sm.size = s.size;
+        sm.kv = parsed.kv;
+        sm.n_kv = parsed.n_kv;
+        i64 no = -1, count = 0;
+        if (!model_get_int(&sm, "split.no", &no) ||
+            !model_get_int(&sm, "split.count", &count) ||
+            count != split_count || no != (i64)i)
+            slog(ERROR, "Incomplete model: shard %s reports split.no=%" PRId64
+                 ", split.count=%" PRId64 ", expected %llu of %d.",
+                 shard_path, no, count,
+                 (unsigned long long)(i + 1), (int)split_count);
+
+        if (i == 0) {
+            m->fd = s.fd;
+            m->map = s.map;
+            m->size = s.size;
+            m->version = parsed.version;
+            m->n_kv = parsed.n_kv;
+            m->alignment = parsed.alignment;
+            m->kv = parsed.kv;
+        } else {
+            sfree(parsed.kv);
+        }
+
+        u64 old_count = m->n_tensor;
+        m->tensor = srealloc(m->tensor,
+                             (size_t)(old_count + parsed.n_tensor) * sizeof(*m->tensor));
+        if (parsed.n_tensor)
+            memcpy(&m->tensor[old_count], parsed.tensor,
+                   (size_t)parsed.n_tensor * sizeof(*m->tensor));
+        for (u64 t = old_count; t < old_count + parsed.n_tensor; t++)
+            m->tensor[t].shard = (u32)i;
+        m->n_tensor = old_count + parsed.n_tensor;
+        sfree(parsed.tensor);
+        m->shards[i] = s;
+    }
+
     for (u64 i = 0; i < m->n_tensor; i++) {
-        m->tensor[i].offset += data_base;
-        m->tensor[i].data = m->map + m->tensor[i].offset;
+        for (u64 j = i + 1; j < m->n_tensor; j++) {
+            if (key_eq(m->tensor[i].key, m->tensor[j].key))
+                slog(ERROR, "Incomplete model: duplicate tensor %s across shards.",
+                     get_key_name(m->tensor[i].key));
+        }
     }
 
     m->arch = model_detect_arch(m);
-
     model_completeness_check(m);
-
     return m;
 }
 
@@ -1544,9 +1942,21 @@ static void model_summary(Model *m) {
 }
 
 
-/* Release the model (munmap + close); currently an empty shell. */
+/* Release every mapped shard and the model's descriptor arrays. */
 void model_close(Model *m) {
-
+    if (!m) return;
+    if (m->shards) {
+        for (u64 i = 0; i < m->n_shard; i++) {
+            if (m->shards[i].map && m->shards[i].map != MAP_FAILED)
+                munmap(m->shards[i].map, m->shards[i].size);
+            if (m->shards[i].fd >= 0)
+                close(m->shards[i].fd);
+        }
+        sfree(m->shards);
+    }
+    sfree(m->kv);
+    sfree(m->tensor);
+    sfree(m);
 }
 
 /* Open the engine: take the instance lock, then load the model,
@@ -2148,6 +2558,7 @@ Session *session_create(Engine *en, u32 ctx_size, u32 n_ubatch,
         case ARCH_LLAMA:     s->ops = llama_ops;     break;
         case ARCH_QWEN2:     s->ops = qwen25_ops;    break;
         case ARCH_QWEN3:     s->ops = qwen35_ops;    break;
+        case ARCH_QWEN4EXP:  s->ops = qwen4exp_ops;  break;
         case ARCH_DEEPSEEK:  s->ops = deepseek_ops;  break;
         case ARCH_FALCON:    s->ops = falcon_ops;    break;
         case ARCH_FALCON_H1: s->ops = falcon_h1_ops; break;
