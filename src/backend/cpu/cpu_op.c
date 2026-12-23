@@ -1144,7 +1144,6 @@ bool cpu_op_moe_swiglu(OpCtx *c) {
                 }
             }
             if (best < 0) {
-                slog(WARN, "moe_swiglu: selection failed at row %u", p);
                 sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
                 return false;
             }

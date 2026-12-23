@@ -1695,11 +1695,7 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
         u32 r    = sink[i] ? 1u : n;            /* sink: last batch row only */
         u32 base = sink[i] ? n - 1 : 0;         /* batch row of local row 0  */
         if (od == 0 || r == 0) goto fail;
-        if ((size_t)r * od * sizeof(float) > node->data_cap) {
-            slog(WARN, "graph_compute: op %s slot too small (%u x %u)",
-                 op_name(node->op), r, od);
-            goto fail;
-        }
+        if ((size_t)r * od * sizeof(float) > node->data_cap) goto fail;
         float *dst = (float *)node->data;
 
         int    st_cls = op_stat_class(node->op);
@@ -1711,11 +1707,7 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
         };
             
         bool ok = graph_op_compute(ctx);
-        if (!ok) {
-            slog(WARN, "graph_compute: op %s at node %u (layer %u) failed",
-                 op_name(node->op), node->idx, node->layer);
-            goto fail;
-        }
+        if (!ok) goto fail;
 
         
         /* Graph stats. */
