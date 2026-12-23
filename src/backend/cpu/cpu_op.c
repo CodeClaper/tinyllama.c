@@ -373,10 +373,13 @@ static bool mat_mat_mul(float *Y, TensorInfo *tw, const float *X,
 }
 
 
-/* SiLU activation in-place. */
+/* SiLU activation in-place (stable for large inputs under fast-math). */
 static void silu(float *x, int n) {
-    for (int i = 0; i < n; i++)
-        x[i] = x[i] / (1.0f + expf(-x[i]));
+    for (int i = 0; i < n; i++) {
+        float v = x[i];
+        x[i] = (v >= 0.0f) ? v / (1.0f + expf(-v))
+                           : (v * expf(v)) / (1.0f + expf(v));
+    }
 }
 
 /* Softmax in-place on a slice of length n. */
@@ -400,10 +403,14 @@ static float softplus(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
-/* Sigmoid: y = 1 / (1 + exp(-x)).  Naturally stable: for x << -88,
- * expf(-x) overflows to +inf and the result saturates to 0. */
+/* Sigmoid: stable for large magnitudes under fast-math/vectorisation. */
 static float sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    if (x >= 0.0f) {
+        float e = expf(-x);
+        return 1.0f / (1.0f + e);
+    }
+    float e = expf(x);
+    return e / (1.0f + e);
 }
 
 /* ---- SSM (Gated DeltaNet) kernels ----
@@ -1137,6 +1144,7 @@ bool cpu_op_moe_swiglu(OpCtx *c) {
                 }
             }
             if (best < 0) {
+                slog(WARN, "moe_swiglu: selection failed at row %u", p);
                 sfree(probs); sfree(chosen); sfree(weights); sfree(hidden);
                 return false;
             }
@@ -1612,6 +1620,10 @@ done:
     sfree(heap_idx);
     sfree(sel_pos);
     return ok;
+}
+
+bool cpu_op_qsa_attn(OpCtx *c) {
+    return op_qsa_attn(c);
 }
 
 static bool op_attn(OpCtx *c) {

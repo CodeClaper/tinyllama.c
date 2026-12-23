@@ -1043,9 +1043,10 @@ static bool arena_plan(Graph *g, Session *s) {
 
         u32 b = (u32)nodes[i]->backend;
         u64 off;
+        bool leaf = nodes[i]->op == OP_INPUT || nodes[i]->op == OP_PLE_IDS;
         u32 best = fcnt[b];              /* smallest chunk that fits */
         u64 best_sz = UINT64_MAX;
-        for (u32 f = 0; f < fcnt[b]; f++) {
+        if (!leaf) for (u32 f = 0; f < fcnt[b]; f++) {
             if (fsz[b][f] >= (u64)need[i] && fsz[b][f] < best_sz) {
                 best    = f;
                 best_sz = fsz[b][f];
@@ -1283,14 +1284,16 @@ static bool graph_warmup(Graph *g) {
             TensorInfo *w = n->weights[k];
             if (!w) continue;
 #if defined(GPU_BUILD)
-            if (n->backend == BACKEND_CUDA && !gpu_weight_dev(w)) {
+            if (n->backend == BACKEND_CUDA && n->op != OP_GATHER_ROWS &&
+                !gpu_weight_dev(w)) {
                 slog(WARN, "graph_warmup: CUDA upload failed for %.*s",
                      (int)w->key.len, w->key.content ? w->key.content : "?");
                 return false;
             }
 #endif
 #if defined(METAL_BUILD)
-            if (n->backend == BACKEND_METAL) metal_weight_preload(w);
+            if (n->backend == BACKEND_METAL && n->op != OP_GATHER_ROWS)
+                metal_weight_preload(w);
 #endif
         }
     }
@@ -1692,7 +1695,11 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
         u32 r    = sink[i] ? 1u : n;            /* sink: last batch row only */
         u32 base = sink[i] ? n - 1 : 0;         /* batch row of local row 0  */
         if (od == 0 || r == 0) goto fail;
-        if ((size_t)r * od * sizeof(float) > node->data_cap) goto fail;
+        if ((size_t)r * od * sizeof(float) > node->data_cap) {
+            slog(WARN, "graph_compute: op %s slot too small (%u x %u)",
+                 op_name(node->op), r, od);
+            goto fail;
+        }
         float *dst = (float *)node->data;
 
         int    st_cls = op_stat_class(node->op);
@@ -1704,7 +1711,12 @@ static bool graph_compute_locked(Graph *g, const GraphBatch *b, Session *s) {
         };
             
         bool ok = graph_op_compute(ctx);
-        if (!ok) goto fail;
+        if (!ok) {
+            slog(WARN, "graph_compute: op %s at node %u (layer %u) failed",
+                 op_name(node->op), node->idx, node->layer);
+            goto fail;
+        }
+
         
         /* Graph stats. */
         op_stat_secs[st_cls] += graph_now() - st_t0;

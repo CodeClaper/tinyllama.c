@@ -16,4 +16,8 @@ bool cpu_graph_op(OpCtx *c);
 /* Shared host implementation for the generic SwiGLU MoE op. */
 bool cpu_op_moe_swiglu(OpCtx *c);
 
+/* Host implementation of the stateful QSA attention op (also used by
+ * CUDA through a device-state staging fallback). */
+bool cpu_op_qsa_attn(OpCtx *c);
+
 #endif

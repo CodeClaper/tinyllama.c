@@ -24,6 +24,8 @@
 
 extern "C" {
 #include "../../model/model.h"
+#include "../../core.h"
+#include "../../mm.h"
 #include "../../slog.h"
 #include "../cpu/cpu_op.h"
 }
@@ -1213,6 +1215,56 @@ static bool gpu_op_gather_rows(OpCtx *c) {
     if (ids_stride < ids_per_row) ids_stride = ids_per_row;
     TensorInfo *table = c->node->weights[0];
     if (!table || table->ndim < 2) return false;
+
+    /* Large gather tables (Qwen4-Exp PLE n-gram embeddings, tens of GB)
+     * must stay in host mmap space; gather rows on the host and copy only
+     * the resulting rows to the device. */
+    if (table->bytes > ((u64)512 << 20)) {
+        bool row_major = (table->dim[1] == (i64)row_dim);
+        bool col_major = !row_major && (table->dim[0] == (i64)row_dim);
+        if (!row_major && !col_major) return false;
+        u64 n_rows = row_major ? (u64)table->dim[0] : (u64)table->dim[1];
+        u64 row_stride = (u64)table->dim[1];
+        u32 nbuf = c->r * ids_stride;
+        u32 *ids_h = (u32 *)smalloc((u64)nbuf * sizeof(u32));
+        float *out_h = (float *)smalloc((u64)c->r * c->od * sizeof(float));
+        bool ok = false;
+        const u32 *ids_dev = (const u32 *)op_src(c, 0) +
+                             (u64)c->base * ids_stride;
+        if (!ids_h || !out_h) goto host_done;
+        if (cudaMemcpy(ids_h, ids_dev,
+                       (size_t)nbuf * sizeof(u32), cudaMemcpyDeviceToHost)
+            != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto host_done;
+        }
+        for (u32 p = 0; p < c->r; p++) {
+            const u32 *ip = ids_h + (u64)p * ids_stride;
+            float *dp = out_h + (u64)p * c->od;
+            for (u32 h = 0; h < ids_per_row; h++) {
+                u64 id = ip[h];
+                if (id >= n_rows) goto host_done;
+                float *hp = dp + (u64)h * row_dim;
+                if (row_major) {
+                    tensor_get_f32_batch(table, id * row_stride, row_dim, hp);
+                } else {
+                    for (u64 d = 0; d < row_dim; d++)
+                        hp[d] = tensor_get_f32(table, id + d * row_stride);
+                }
+            }
+        }
+        if (cudaMemcpy(c->dst, out_h, (size_t)c->r * c->od * sizeof(float),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto host_done;
+        }
+        ok = true;
+    host_done:
+        sfree(ids_h);
+        sfree(out_h);
+        return ok;
+    }
+
     u8 *raw = gpu_weight_dev(table);
     if (!raw) return false;
 
@@ -1503,6 +1555,163 @@ fail:
  * Dispatch — the GPU twin of graph.c's op_table
  * ================================================================ */
 
+static bool gpu_op_qsa_attn(OpCtx *c) {
+    if (!c || !c->g || !c->g->plan || !c->g->plan->cache ||
+        !c->g->plan->cache->std || !c->cfg || c->g->state == NULL)
+        return false;
+
+    Graph *g = c->g;
+    u32 k_st = op_param(c, 5), p_st = op_param(c, 6);
+    u32 layer = op_param(c, 0);
+    if (k_st >= g->n_state || p_st >= g->n_state) return false;
+
+    size_t out_sz = (size_t)c->r * c->od * sizeof(float);
+    void *hs[2 * GRAPH_NODE_MAX_SRC] = { NULL };
+    float *hd = NULL;
+    void **st_arr = NULL;
+    void *ks_h = NULL, *ps_h = NULL, *kh_h = NULL, *vh_h = NULL;
+    AttnKvCache *std_copy = NULL;
+    GraphNode local = *c->node;
+    GraphNode srccopy[GRAPH_NODE_MAX_SRC];
+    GraphNode srccopy2[GRAPH_NODE_MAX_SRC];
+    GraphPlan lp;
+    KvCache lkc;
+    AttnKvCache *oakc = NULL;
+    u32 khd;
+    size_t kv_sz = 0;
+    size_t k_st_sz = 0, p_st_sz = 0;
+    Graph lg;
+    OpCtx hc;
+    bool ok = false;
+
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src[k];
+        if (!s) { local.src[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (!bytes) goto done;
+        hs[k] = malloc(bytes);
+        if (!hs[k]) goto done;
+        if (cudaMemcpy(hs[k], s->data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+        srccopy[k] = *s;
+        srccopy[k].data = hs[k];
+        local.src[k] = &srccopy[k];
+    }
+    for (int k = 0; k < GRAPH_NODE_MAX_SRC; k++) {
+        GraphNode *s = c->node->src2[k];
+        if (!s) { local.src2[k] = NULL; continue; }
+        size_t bytes = s->data_cap;
+        if (!bytes) goto done;
+        hs[GRAPH_NODE_MAX_SRC + k] = malloc(bytes);
+        if (!hs[GRAPH_NODE_MAX_SRC + k]) goto done;
+        if (cudaMemcpy(hs[GRAPH_NODE_MAX_SRC + k], s->data, bytes,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+        srccopy2[k] = *s;
+        srccopy2[k].data = hs[GRAPH_NODE_MAX_SRC + k];
+        local.src2[k] = &srccopy2[k];
+    }
+
+    k_st_sz = g->state_size[k_st];
+    p_st_sz = g->state_size[p_st];
+    ks_h = malloc(k_st_sz ? k_st_sz : 1);
+    ps_h = malloc(p_st_sz ? p_st_sz : 1);
+    st_arr = (void **)malloc((size_t)g->n_state * sizeof(void *));
+    if (!ks_h || !ps_h || !st_arr) goto done;
+    if (g->state_backend[k_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(ks_h, g->state[k_st], k_st_sz, cudaMemcpyDeviceToHost)
+            != cudaSuccess) { (void)cudaGetLastError(); goto done; }
+    } else {
+        memcpy(ks_h, g->state[k_st], k_st_sz);
+    }
+    if (g->state_backend[p_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(ps_h, g->state[p_st], p_st_sz, cudaMemcpyDeviceToHost)
+            != cudaSuccess) { (void)cudaGetLastError(); goto done; }
+    } else {
+        memcpy(ps_h, g->state[p_st], p_st_sz);
+    }
+    memcpy(st_arr, g->state, (size_t)g->n_state * sizeof(void *));
+    st_arr[k_st] = ks_h;
+    st_arr[p_st] = ps_h;
+
+    lp = *g->plan;
+    lkc = *lp.cache;
+    oakc = &lp.cache->std[layer];
+    khd = c->cfg->kv_head_dim ? c->cfg->kv_head_dim : c->cfg->head_dim;
+    kv_sz = (size_t)oakc->cap * c->cfg->n_kv_head * khd * sizeof(float);
+    kh_h = malloc(kv_sz ? kv_sz : 1);
+    vh_h = malloc(kv_sz ? kv_sz : 1);
+    std_copy = (AttnKvCache *)malloc((size_t)lkc.n_layer * sizeof(AttnKvCache));
+    if (!kh_h || !vh_h || !std_copy) goto done;
+    if (kv_sz) {
+        if (cudaMemcpy(kh_h, oakc->k, kv_sz, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(vh_h, oakc->v, kv_sz, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            goto done;
+        }
+    }
+    memcpy(std_copy, lkc.std, (size_t)lkc.n_layer * sizeof(AttnKvCache));
+    std_copy[layer].k = (float *)kh_h;
+    std_copy[layer].v = (float *)vh_h;
+    lkc.std = std_copy;
+    lp.cache = &lkc;
+
+    lg = *g;
+    lg.plan = &lp;
+    lg.state = st_arr;
+
+    hd = (float *)malloc(out_sz ? out_sz : 1);
+    if (!hd) goto done;
+
+    hc = *c;
+    hc.g = &lg;
+    hc.node = &local;
+    hc.dst = hd;
+    ok = cpu_op_qsa_attn(&hc);
+    if (!ok) goto done;
+
+    if (g->state_backend[k_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(g->state[k_st], ks_h, k_st_sz, cudaMemcpyHostToDevice)
+            != cudaSuccess) { (void)cudaGetLastError(); ok = false; goto done; }
+    } else {
+        memcpy(g->state[k_st], ks_h, k_st_sz);
+    }
+    if (g->state_backend[p_st] == BACKEND_CUDA) {
+        if (cudaMemcpy(g->state[p_st], ps_h, p_st_sz, cudaMemcpyHostToDevice)
+            != cudaSuccess) { (void)cudaGetLastError(); ok = false; goto done; }
+    } else {
+        memcpy(g->state[p_st], ps_h, p_st_sz);
+    }
+    if (kv_sz) {
+        if (cudaMemcpy(oakc->k, kh_h, kv_sz, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(oakc->v, vh_h, kv_sz, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+            goto done;
+        }
+    }
+    oakc->n = std_copy[layer].n;
+    if (cudaMemcpy(c->dst, hd, out_sz, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ok = false;
+    }
+
+done:
+    if (hd) free(hd);
+    for (int k = 0; k < 2 * GRAPH_NODE_MAX_SRC; k++) free(hs[k]);
+    free(ks_h);
+    free(ps_h);
+    free(kh_h);
+    free(vh_h);
+    free(st_arr);
+    free(std_copy);
+    return ok;
+}
+
 bool gpu_graph_op(OpCtx *c) {
     if (!c || !c->g || !c->s || !c->cfg || !c->node || !c->dst || c->od == 0)
         return false;
@@ -1538,6 +1747,7 @@ bool gpu_graph_op(OpCtx *c) {
         case OP_SSM_CONV_PLE: return gpu_op_ssm_conv_ple(c);
         case OP_SSM_DELTA:      return gpu_op_ssm_delta(c);
         case OP_ATTN:           return gpu_op_attn(c);
+        case OP_QSA_ATTN:       return gpu_op_qsa_attn(c);
         case OP_L2_NORM:        return gpu_host_fallback(c, ink_op_l2_norm);
         case OP_RMS_NORM_VEC_NW:return gpu_host_fallback(c, ink_op_rms_norm_vec_nw);
         case OP_CONCAT:         return gpu_host_fallback(c, ink_op_concat);
