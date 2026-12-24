@@ -83,8 +83,17 @@ GPU=1 make
 # Metal GPU build (macOS only; requires clang + Metal framework)
 METAL=1 make
 
-# Run tests
+# Run C unit tests
 make check
+
+# Run Python integration tests (synthetic tiny GGUF fixtures; no model files needed)
+make check-pytest
+
+# Run real-model smoke tests against a local GGUF collection (skips unavailable architectures)
+make check-models MODEL_ROOT=/path/to/models
+
+# Run optional GPU synthetic tests (requires a GPU-enabled build/device)
+make check-gpu
 
 # Package the current git HEAD as a source tarball
 make archive
@@ -94,6 +103,8 @@ make clean
 ```
 
 Binaries are produced at `src/server`, `src/chat`, and `src/bench`.
+
+The pytest suite lives in `test/py/`. Synthetic architecture tests generate tiny GGUF v3 models on the fly, so contributors do not need large local checkpoints. Real-model smoke tests are opt-in via `MODEL_ROOT`; missing architectures are reported as skipped.
 
 ## Usage
 

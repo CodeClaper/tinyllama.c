@@ -19,6 +19,15 @@ archive:
 check:
 	@$(MAKE) -C test check
 
+check-pytest:
+	python3 -m pytest test/py -m "not models and not gpu"
+
+check-models:
+	MODEL_ROOT=$(MODEL_ROOT) python3 -m pytest test/py -m models
+
+check-gpu:
+	MODEL_ROOT=$(MODEL_ROOT) python3 -m pytest test/py -m gpu
+
 clean:
 	$(foreach dir, $(SUBDIRS), $(MAKE) -C $(dir) clean;)
 
