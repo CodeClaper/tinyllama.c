@@ -1299,6 +1299,7 @@ static void usage(FILE *file, int exit_code) {
     fprintf(file, "  -pp | --presence-penalty  <float>   Presence penalty, default 0.0 (0.0=disabled)\n");
     fprintf(file, "  -i  | --inspect           <none>    Inspect the engine/model\n");
     fprintf(file, "  -g  | --graph             <none>    Draw the graph workflow and exit\n");
+    fprintf(file, "        --graph-stats       <none>    Print graph stats when available\n");
     exit(exit_code);
 }
 
@@ -1354,6 +1355,7 @@ static ServerOptions parse_options(int argc, char *argv[]) {
         else if (!strcmp(arg, "-pp")  || !strcmp(arg, "--presence-penalty")) so.sample.presence_penalty = parse_float(parse_arg(argc, argv, &i, arg));
         else if (!strcmp(arg, "-i")   || !strcmp(arg, "--inspect")) { so.inspect = true; so.engine.inspect = true; }
         else if (!strcmp(arg, "-g")   || !strcmp(arg, "--graph")) so.show_graph = true;
+        else if (!strcmp(arg, "--graph-stats")) so.show_graph_stats = true;
         else {
             fprintf(stderr, "Unkonow option: %s.\n", arg);
             usage(stderr, 2);
@@ -1492,6 +1494,8 @@ int main(int argc, char *argv[]) {
         if (!graph_prepare(s))
             slog(WARN, "Graph warmup failed for session %d; first request "
                  "will be slower", i + 1);
+        if (so.show_graph_stats && s->graph)
+            s->graph->print_stats = true;
     }
     if (so.n_parallel > 1)
         slog(INFO, "Parallel slots: %d (threads per slot: %d)",

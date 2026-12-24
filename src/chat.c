@@ -26,6 +26,7 @@ typedef struct {
     const char      *system;
     const char      *input;
     bool            no_think;
+    bool            graph_stats;
 } ChatOptions;
 
 /* Usage. */
@@ -50,6 +51,7 @@ static void usage(FILE *file, int exit_code) {
     fprintf(file, "  -rl | --repeat-last-n     <int>     Repeat penalty lookback, default 64\n");
     fprintf(file, "  -fp | --frequency-penalty <float>   Frequency penalty, default 0.0 (0.0=disabled)\n");
     fprintf(file, "  -pp | --presence-penalty  <float>   Presence penalty, default 0.0 (0.0=disabled)\n");
+    fprintf(file, "        --graph-stats       <none>    Print graph stats when available\n");
     exit(exit_code);
 }
 
@@ -127,6 +129,7 @@ static ChatOptions parse_options(int argc, char *argv[]) {
         else if (!strcmp(arg, "-pp") || !strcmp(arg, "--presence-penalty")) co.sample.presence_penalty = parse_float(parse_arg(argc, argv, &i, arg));
         else if (!strcmp(arg, "-s")  || !strcmp(arg, "--system")) co.system = parse_arg(argc, argv, &i, arg);
         else if (!strcmp(arg, "-i")  || !strcmp(arg, "--input")) co.input = parse_arg(argc, argv, &i, arg);
+        else if (!strcmp(arg, "--graph-stats")) co.graph_stats = true;
         else {
             fprintf(stderr, "Unknown option: %s.\n", arg);
             usage(stderr, 2);
@@ -320,6 +323,8 @@ int main(int argc, char *argv[]) {
      * the device backend so the first turn only pays compute. */
     if (!graph_prepare(session))
         fprintf(stderr, "Warning: graph warmup failed; first turn will be slower.\n");
+    if (co.graph_stats && session->graph)
+        session->graph->print_stats = true;
 
     Vocab *v = engine->vocab;
     u32 max_tokens = session->max_tokens > 0 ? session->max_tokens : 256;

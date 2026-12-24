@@ -751,9 +751,8 @@ Graph *graph_new(void) {
     return scalloc(1, sizeof(Graph));
 }
 
-void graph_free(Graph *g) {
+void graph_stats_print(const Graph *g) {
     if (!g) return;
-    /* Dump the per-op timing accumulated over the graph's lifetime. */
     double total = 0.0;
     u64    calls = 0;
     for (size_t i = 0; i < sizeof(op_stat_secs) / sizeof(op_stat_secs[0]); i++) {
@@ -786,6 +785,12 @@ void graph_free(Graph *g) {
                         backend_name((BackendType)b),
                         (double)g->plan->arena_size[b] / 1048576.0);
     }
+}
+
+void graph_free(Graph *g) {
+    if (!g) return;
+    if (g->print_stats)
+        graph_stats_print(g);
     memset(op_stat_secs, 0, sizeof(op_stat_secs));
     memset(op_stat_calls, 0, sizeof(op_stat_calls));
 

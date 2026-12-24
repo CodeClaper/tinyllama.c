@@ -29,6 +29,9 @@ void graph_free(Graph *g);
  * attached weights, followed by a summary of the sink nodes. */
 void graph_drawer(const Graph *g);
 
+/* Print the per-op timing and arena memory stats. */
+void graph_stats_print(const Graph *g);
+
 /* Tag every node appended after this call with `layer`.  Builders call
  * it once per transformer layer; layer == cfg.n_layer marks the final
  * norm / LM head so it stays on the CPU side of an offload split. */

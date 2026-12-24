@@ -104,6 +104,7 @@ typedef struct {
     SampleParam sample;
     bool inspect;
     bool show_graph;
+    bool show_graph_stats;
     bool no_think;
 } ServerOptions;
 
@@ -605,6 +606,7 @@ typedef struct Graph {
     BackendType  *state_backend;
     u32         n_state;
     u32         state_cap;
+    bool        print_stats;    /* dump timing/arena stats in graph_free() */
 } Graph;
 
 /* Execution batch: `n` token ids starting at absolute position `pos`
