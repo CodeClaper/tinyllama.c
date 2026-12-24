@@ -85,7 +85,7 @@ GPU=1 make
 # Metal GPU build (macOS only; requires clang + Metal framework)
 METAL=1 make
 
-# Run C unit tests
+# Run C unit tests and Python integration tests
 make check
 
 # Run Python integration tests (synthetic tiny GGUF fixtures; no model files needed)
