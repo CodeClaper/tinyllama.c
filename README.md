@@ -4,11 +4,12 @@
   <img src="docs/banner.svg" alt="tinyllama.c — pure C LLM inference, GGUF v3" width="686">
 </p>
 
-Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pure C. It runs GGUF v3 model files (the format used by llama.cpp), loading them via mmap for zero-copy access. It provides three modes of operation:
+Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pure C. It runs GGUF v3 model files (the format used by llama.cpp), loading them via mmap for zero-copy access. It provides four modes of operation:
 
 - **server** — OpenAI-compatible HTTP chat server
 - **chat** — Interactive CLI chat
 - **bench** — CLI inference benchmark
+- **test** — Deterministic inference test CLI with token/logit dumps
 
 ## Features
 
@@ -60,12 +61,13 @@ Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pur
 - **Compiler:** GCC
 - **Libraries:** libm (math), pthreads; eventfd on Linux (self-pipe on other platforms)
 - **Optional:** CUDA toolkit (nvcc) for the GPU backend, or macOS with Xcode command line tools for the Metal backend
+- **Optional tests:** Python 3 and pytest for the integration test suite
 - **OS:** Linux and macOS (uses `mmap`; `select` for the event loop)
 
 ## Build
 
 ```bash
-# Release build (O3, march=native, LTO) — produces server, chat, and bench
+# Release build (O3, march=native, LTO) — produces server, chat, bench, and test
 make
 
 # Debug build (release flags + -g -DDEBUG; enables asserts, runs at near-release speed)
@@ -102,7 +104,7 @@ make archive
 make clean
 ```
 
-Binaries are produced at `src/server`, `src/chat`, and `src/bench`.
+Binaries are produced at `src/server`, `src/chat`, `src/bench`, and `src/test`.
 
 The pytest suite lives in `test/py/`. Synthetic architecture tests generate tiny GGUF v3 models on the fly, so contributors do not need large local checkpoints. Real-model smoke tests are opt-in via `MODEL_ROOT`; missing architectures are reported as skipped.
 
@@ -252,6 +254,48 @@ reply, and exits.
 
 The benchmark runs the prompt through prefill and generation phases, repeating `-r` times, then prints timing statistics including average tokens/second for both phases and peak memory usage. A GPU build prints the active device (`CUDA`, `Metal`, or `CPU`).
 
+### Test — deterministic inference and token/logit dumps
+
+`src/test` runs greedy inference without sampling noise and emits machine-readable token and logit data for golden/regression checks and reference comparisons.
+
+```bash
+# Generate deterministic tokens and inspect the prompt-position logits
+./src/test -m model.gguf -ngl 0 -c 256 -ub 16 -n 4 \
+  -i "Hello" --dump-tokens --dump-logits --logits-top 10 --dump-text
+```
+
+Options:
+
+```text
+-m  | --model           <path>    Model GGUF path (required)
+-i  | --input           <text>    Prompt passed through the model's chat template
+    | --ids             <list>    Exact prompt token IDs, comma/space separated
+-s  | --system          <text>    Optional system prompt
+-c  | --ctx             <int>     Context size (default: auto)
+-ub | --ubatch          <int>     Max tokens per forward pass (default: 512)
+-n  | --tokens          <int>     Greedy tokens to generate (default: 16)
+-T  | --threads         <int>     Thread count (default: CPU cores)
+-ngl| --n-gpu-layers    <int>     GPU layers (-1=auto, 0=CPU)
+-nt | --no-thinking               Disable thinking prompt block
+    | --ignore-eos                Do not stop generation at EOS
+    | --dump-tokens               Print prompt/generated token IDs
+    | --dump-logits               Print top logits from the final prompt position
+    | --logits-top      <int>     Number of logits to print (default: 10, 0=all)
+    | --dump-text                 Print decoded generated text
+```
+
+Output format:
+
+```text
+prompt_tokens: 1 2 3
+logit 0 1234 12.345
+logit 1 5678 10.222
+generated_tokens: 1234 5678
+text: ...
+```
+
+`--dump-tokens` and `--dump-logits` are stable enough for golden files; `--ids` allows exact token-sequence comparisons against reference implementations.
+
 ### Partial GPU offload (`-ngl`)
 
 `-ngl N` places the first `N` transformer layers on the GPU and runs the rest on the CPU, so a model whose weights exceed VRAM can still use the card. The default `-ngl -1` auto-fits `N` from the free device memory; `-ngl 0` forces CPU-only; `N >= n_layer` runs the whole model on the device. Weights of CPU layers stay in the mmap'd file, and only the hidden state at the split layer crosses the bus once per forward pass (`OP_D2H`), with the reverse copy (`OP_H2D`) when a later layer returns to the device. Each backend has its own activation arena and KV cache, and the runtime rejects a split that does not fit rather than silently falling back.
@@ -288,6 +332,7 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
   - server.c          — CLI entry point, HTTP server, request worker pool, option parsing
   - chat.c            — Interactive CLI chat
   - bench.c           — Inference benchmark
+  - test.c            — Deterministic inference/test CLI (token/logit dumps)
   - core.c / core.h   — Engine/model loading, GGUF parsing
   - graph.c / graph.h — Forward-pass graph construction, scheduling, visualization
   - mm.c              — Safe memory allocators
@@ -361,6 +406,8 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
     - test_utils.c    — Utility function tests
     - test_gpu.c      — GPU backend tests (`GPU=1 make check`)
     - test_metal.c    — Metal backend tests (`METAL=1 make check`)
-  - py/               — Test utilities
+  - py/               — Python/pytest integration tests
+    - gguf_tiny.py    — Stdlib-only GGUF v3 writer and tiny synthetic model fixtures
+    - test_models.py  — Architecture smoke, real-model, and GPU pytest tests
     - generate_test_vectors.py
 ```
