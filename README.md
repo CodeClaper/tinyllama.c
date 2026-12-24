@@ -27,6 +27,7 @@ Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pur
   - LLaMA
   - Qwen2
   - Qwen3 / Qwen3.5
+  - Qwen4-Exp (hyper-connections, Gated DeltaNet / QSA hybrid attention, sparse MoE + shared expert, PLE n-gram embeddings)
   - Falcon-H1 (attention + Mamba2 hybrid)
   - Gemma 3
   - Inkling-2 / Inkling-2-Loop (short convolutions, relative attention, MoE, looped core)
@@ -46,6 +47,7 @@ Tinyllama.c is a tiny and simple local inference engine for LLMs, written in pur
 |---|---|---|
 | Qwen2 / Qwen2.5 | `qwen2` | Supported |
 | Qwen3 / Qwen3.5 | `qwen35` | Supported |
+| Qwen4-Exp | `qwen4exp` | Supported |
 | LLaMA / Llama 2 / Llama 3 / Llama 3.1 / Llama 3.2 | `llama` | Supported |
 | DeepSeek-V2 | `deepseek2` | WIP |
 | Falcon | `falcon` | WIP |
@@ -147,7 +149,7 @@ curl http://localhost:8080/v1/chat/completions \
 Function tools can be supplied through the OpenAI `tools` and `tool_choice`
 fields. Tool support is selected by the model architecture:
 
-- **Qwen3.5** uses the XML form from its GGUF chat template:
+- **Qwen3.5 / Qwen4-Exp** uses the XML form from its GGUF chat template:
   `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`.
 - **Qwen2** uses `<tool_call>{"name":...,"arguments":{...}}</tool_call>`
   (Hermes-style `to=name` calls are also accepted).
@@ -312,6 +314,7 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
     - llama.c         — LLaMA architecture
     - qwen25.c        — Qwen2.5 architecture
     - qwen35.c        — Qwen3.5 architecture
+    - qwen4exp.c      — Qwen4-Exp architecture (HC, Gated DeltaNet, QSA, PLE, MoE)
     - deepseek.c      — DeepSeek architecture (WIP)
     - falcon.c        — Falcon architecture (WIP)
     - falcon_h1.c     — Falcon-H1 architecture (attention + Mamba2)
