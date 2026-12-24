@@ -407,7 +407,11 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
     - test_gpu.c      — GPU backend tests (`GPU=1 make check`)
     - test_metal.c    — Metal backend tests (`METAL=1 make check`)
   - py/               — Python/pytest integration tests
-    - gguf_tiny.py    — Stdlib-only GGUF v3 writer and tiny synthetic model fixtures
-    - test_models.py  — Architecture smoke, real-model, and GPU pytest tests
+    - conftest.py          — Shared binaries fixture for pytest
+    - gguf_tiny.py         — Stdlib-only GGUF v3 writer and tiny synthetic model fixtures
+    - model_test_utils.py  — Shared smoke, GPU, and real-model test helpers
+    - logits_test_utils.py — Shared logits dump, comparison, and CPU/GPU helpers
+    - test_cli.py          — `src/test` dump and unknown-architecture tests
+    - test_<arch>.py       — Per-architecture smoke, logits, real-model, and GPU tests
     - generate_test_vectors.py
 ```

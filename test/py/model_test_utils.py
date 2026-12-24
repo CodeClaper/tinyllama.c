@@ -1,9 +1,4 @@
-"""Integration tests for model architectures.
-
-Two layers:
-  * synthetic tiny GGUF fixtures generated locally (no external models needed)
-  * optional real local models under MODEL_ROOT, skipped when unavailable
-"""
+"""Shared helpers for per-architecture model tests."""
 from __future__ import annotations
 
 import glob
@@ -25,35 +20,19 @@ CHAT = SRC / "chat"
 SERVER = SRC / "server"
 TESTBIN = SRC / "test"
 
-SYNTH_ARCHES = [
-    ("llama", "llama"),
-    ("qwen2", "qwen2"),
-    ("qwen35", "qwen35"),
-    ("gemma3", "gemma3"),
-    ("falcon_h1", "falcon-h1"),
-    ("inkling2", "inkling2"),
-    ("inkling2_loop", "inkling2_loop"),
-    ("qwen4exp", "qwen4exp"),
-]
-
-
-@pytest.fixture(scope="session")
-def binaries():
-    if not (CHAT.exists() and SERVER.exists() and TESTBIN.exists()):
-        subprocess.run(["make", "-C", str(SRC), "-j2", "chat", "server", "test"],
-                       check=True, timeout=600)
-    return CHAT, SERVER
-
-
 _LOCK = str(pathlib.Path(tempfile.gettempdir()) / f"tinyllama_pytest_{os.getpid()}.lock")
+
+MODEL_ROOT = os.environ.get("MODEL_ROOT")
+GRAPH_ARCHES = {"llama", "qwen2", "qwen35", "qwen4exp",
+                "falcon-h1", "gemma3", "inkling2", "inkling2_loop"}
 
 
 def run(cmd: list[str], timeout: int = 120):
     env = os.environ.copy()
     env.setdefault("TINY_LLAMA_LOCK", _LOCK)
     return subprocess.run(cmd, capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", timeout=timeout,
-                         env=env)
+                          encoding="utf-8", errors="replace", timeout=timeout,
+                          env=env)
 
 
 def assert_smoke(model: str, arch: str, binaries, ngl: str = "0"):
@@ -74,19 +53,14 @@ def assert_smoke(model: str, arch: str, binaries, ngl: str = "0"):
     assert "Forward pass failed" not in (r.stdout + r.stderr)
 
 
-@pytest.mark.parametrize("fixture,arch", SYNTH_ARCHES,
-                         ids=[a for a, _ in SYNTH_ARCHES])
-def test_tiny_arch_graph_and_forward(tmp_path, binaries, fixture, arch):
+def smoke_tiny_arch(tmp_path, binaries, fixture: str, arch: str):
     make = gguf_tiny.TINY_BUILDERS[fixture]
     model = make(str(tmp_path / f"{fixture}.gguf"))
     assert_smoke(model, arch, binaries)
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("fixture,arch", SYNTH_ARCHES,
-                         ids=[a for a, _ in SYNTH_ARCHES])
-def test_tiny_gpu_smoke(tmp_path, binaries, fixture, arch):
-    chat, server = binaries
+def smoke_tiny_gpu_arch(tmp_path, binaries, fixture: str, arch: str):
+    _, server = binaries
     make = gguf_tiny.TINY_BUILDERS[fixture]
     model = make(str(tmp_path / f"{fixture}.gguf"))
     r = run([str(server), "-m", model, "-ngl", "-1", "-c", "256",
@@ -95,41 +69,6 @@ def test_tiny_gpu_smoke(tmp_path, binaries, fixture, arch):
     if r.returncode != 0 or ("cuda" not in out and "metal" not in out):
         pytest.skip("GPU backend/device unavailable")
     assert_smoke(model, arch, binaries, ngl="-1")
-
-
-def test_dump_tool_tokens_and_logits(tmp_path, binaries):
-    make = gguf_tiny.TINY_BUILDERS["llama"]
-    model = make(str(tmp_path / "llama.gguf"))
-    r = run([str(TESTBIN), "-m", model, "-ngl", "0", "-c", "128",
-             "-ub", "16", "-n", "2", "-i", "Hello", "--dump-tokens",
-             "--dump-logits", "--logits-top", "4", "--dump-text"], timeout=120)
-    assert r.returncode == 0, r.stderr
-    lines = r.stdout.splitlines()
-    assert any(line.startswith("prompt_tokens: ") for line in lines)
-    assert any(line.startswith("generated_tokens: ") for line in lines)
-    assert sum(1 for line in lines if line.startswith("logit ")) == 4
-    assert any(line.startswith("text: ") for line in lines)
-
-
-def test_unknown_architecture_rejected(tmp_path, binaries):
-    _, server = binaries
-    model = gguf_tiny.make_unknown_arch(str(tmp_path / "unknown.gguf"))
-    r = run([str(server), "-m", model, "-i"], timeout=60)
-    assert r.returncode != 0
-    assert "Unknown architecture" in (r.stdout + r.stderr)
-
-
-# ---------------------------------------------------------------------------
-# Optional real local models (MODEL_ROOT; skipped when unavailable)
-# ---------------------------------------------------------------------------
-
-MODEL_ROOT = os.environ.get("MODEL_ROOT")
-REAL_ARCHES = [
-    "llama", "qwen2", "qwen35", "qwen4exp", "falcon-h1",
-    "gemma3", "inkling2", "inkling2_loop", "deepseek2", "falcon",
-]
-GRAPH_ARCHES = {"llama", "qwen2", "qwen35", "qwen4exp",
-                "falcon-h1", "gemma3", "inkling2", "inkling2_loop"}
 
 
 def _read_arch(path: str) -> str | None:
@@ -148,7 +87,8 @@ def _read_arch(path: str) -> str | None:
         elif t in (10, 11, 12):
             f.read(8)
         elif t == 8:
-            n = struct.unpack("<Q", f.read(8))[0]; f.read(n)
+            n = struct.unpack("<Q", f.read(8))[0]
+            f.read(n)
         elif t == 9:
             et = struct.unpack("<I", f.read(4))[0]
             n = struct.unpack("<Q", f.read(8))[0]
@@ -161,8 +101,8 @@ def _read_arch(path: str) -> str | None:
         with open(path, "rb") as f:
             if f.read(4) != b"GGUF":
                 return None
-            f.read(4)  # version
-            f.read(8)  # n_tensor
+            f.read(4)
+            f.read(8)
             n_kv = struct.unpack("<Q", f.read(8))[0]
             for _ in range(n_kv):
                 k = read_str(f).decode("utf-8", "replace")
@@ -182,7 +122,7 @@ def _discover_models(root: str | None) -> dict[str, str]:
     for path in glob.glob(os.path.join(root, "**", "*.gguf"), recursive=True):
         base = os.path.basename(path)
         if "-0000" in base and "-of-" in base and "-00001-of-" not in base:
-            continue  # skip secondary split shards
+            continue
         arch = _read_arch(path)
         if arch not in GRAPH_ARCHES:
             continue
@@ -194,9 +134,7 @@ def _discover_models(root: str | None) -> dict[str, str]:
 REAL_MODELS = _discover_models(MODEL_ROOT)
 
 
-@pytest.mark.models
-@pytest.mark.parametrize("arch", REAL_ARCHES)
-def test_real_model_smoke(arch, binaries):
+def smoke_real_arch(arch: str, binaries):
     if not MODEL_ROOT:
         pytest.skip("set MODEL_ROOT to test real GGUF model files")
     if arch not in GRAPH_ARCHES:
