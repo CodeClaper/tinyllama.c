@@ -23,7 +23,7 @@ check-pytest:
 	python3 -m pytest test/py -m "not models and not gpu"
 
 check-models:
-	MODEL_ROOT=$(MODEL_ROOT) python3 -m pytest test/py -m models
+	MODEL_ROOT=$(MODEL_ROOT) python3 -m pytest test/py -m models -v
 
 check-gpu:
 	MODEL_ROOT=$(MODEL_ROOT) python3 -m pytest test/py -m gpu
