@@ -116,6 +116,7 @@ compile_commands.json
 src/server
 src/bench
 src/chat
+src/test
 
 # Source archives produced by `make archive`
 *-*.tar.gz

@@ -66,7 +66,7 @@ MAIN_OBJS = core.o quants.o mm.o slog.o utils.o graph.o \
               model/falcon_h1.o model/gemma3.o model/inkling2.o \
               backend/cpu/cpu.o backend/cpu/cpu_op.o $(GPU_OBJS) $(METAL_OBJS)
 
-all: server chat bench
+all: server chat bench test
 
 server: $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDADDCFLAGS)
@@ -77,6 +77,9 @@ chat: chat.o $(MAIN_OBJS)
 bench: bench.o $(MAIN_OBJS)
 	$(CC) $(CFLAGS) bench.o $(MAIN_OBJS) -o $@ $(LDADDCFLAGS)
 
+test: test.o $(MAIN_OBJS)
+	$(CC) $(CFLAGS) test.o $(MAIN_OBJS) -o $@ $(LDADDCFLAGS)
+
 server.o: server.c def.h el.h http.h banner.h
 	$(CC) $(CFLAGS) -c server.c -o $@
 
@@ -85,6 +88,9 @@ chat.o: chat.c banner.h
 
 bench.o: bench.c
 	$(CC) $(CFLAGS) -c bench.c -o $@
+
+test.o: test.c def.h core.h graph.h utils.h mm.h slog.h
+	$(CC) $(CFLAGS) -c test.c -o $@
 
 http.o: http.c http.h
 	$(CC) $(CFLAGS) -c http.c -o $@
@@ -194,4 +200,4 @@ linenoise.o: linenoise.c linenoise.h
 .PHONY: clean all
 
 clean:
-	rm -f *.o model/*.o backend/cpu/*.o backend/gpu/*.o backend/metal/*.o backend/metal/metal_msl.h server bench rax.o
+	rm -f *.o model/*.o backend/cpu/*.o backend/gpu/*.o backend/metal/*.o backend/metal/metal_msl.h server chat bench test rax.o
