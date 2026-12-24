@@ -214,7 +214,7 @@ def _finish(b: ModelBuilder, path: str | os.PathLike) -> str:
     return b.w.write(path)
 
 
-def make_llama(path: str, n_layer: int = 1) -> str:
+def make_llama(path: str, n_layer: int = 1, return_builder: bool = False):
     b = ModelBuilder("llama")
     b.common(n_layer, 64, 2, 1, 32, 32)
     b.add_tokenizer()
@@ -231,7 +231,8 @@ def make_llama(path: str, n_layer: int = 1) -> str:
         b.mat(p + "ffn_gate.weight", 64, 128)
         b.mat(p + "ffn_up.weight", 64, 128)
         b.mat(p + "ffn_down.weight", 128, 64)
-    return _finish(b, path)
+    out = _finish(b, path)
+    return (out, b) if return_builder else out
 
 
 def make_qwen2(path: str, n_layer: int = 1) -> str:
