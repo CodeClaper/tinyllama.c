@@ -29,6 +29,8 @@ typedef struct {
     u32   logits_top;
 } TestOptions;
 
+typedef struct { u32 id; float val; } LogitPair;
+
 static void usage(FILE *file, int code) {
     fprintf(file, "Usage:   test [options]\n");
     fprintf(file, "Test inference entry: deterministic greedy generation and\n");
@@ -47,7 +49,7 @@ static void usage(FILE *file, int code) {
     fprintf(file, "      | --ignore-eos                Do not stop generation at EOS\n");
     fprintf(file, "      | --dump-tokens               Print prompt and generated token ids\n");
     fprintf(file, "      | --dump-logits               Print top logits from the final prompt position\n");
-    fprintf(file, "      | --logits-top           <int> Number of logits to print (default 10, 0=all)\n");
+    fprintf(file, "      | --logits-top      <int>     Number of logits to print (default 10, 0=all)\n");
     fprintf(file, "      | --dump-text                 Print decoded generated text\n");
     fprintf(file, "  -h  | --help                      Show this help\n");
     exit(code);
@@ -145,7 +147,6 @@ static u32 argmax_logit(const float *logits, u32 n) {
     return best;
 }
 
-typedef struct { u32 id; float val; } LogitPair;
 static int cmp_logit(const void *pa, const void *pb) {
     const LogitPair *a = pa, *b = pb;
     if (a->val < b->val) return 1;

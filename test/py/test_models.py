@@ -12,6 +12,7 @@ import pathlib
 import struct
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -22,6 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 CHAT = SRC / "chat"
 SERVER = SRC / "server"
+TESTBIN = SRC / "test"
 
 SYNTH_ARCHES = [
     ("llama", "llama"),
@@ -37,15 +39,21 @@ SYNTH_ARCHES = [
 
 @pytest.fixture(scope="session")
 def binaries():
-    if not (CHAT.exists() and SERVER.exists()):
-        subprocess.run(["make", "-C", str(SRC), "-j2", "chat", "server"],
+    if not (CHAT.exists() and SERVER.exists() and TESTBIN.exists()):
+        subprocess.run(["make", "-C", str(SRC), "-j2", "chat", "server", "test"],
                        check=True, timeout=600)
     return CHAT, SERVER
 
 
+_LOCK = str(pathlib.Path(tempfile.gettempdir()) / f"tinyllama_pytest_{os.getpid()}.lock")
+
+
 def run(cmd: list[str], timeout: int = 120):
+    env = os.environ.copy()
+    env.setdefault("TINY_LLAMA_LOCK", _LOCK)
     return subprocess.run(cmd, capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", timeout=timeout)
+                         encoding="utf-8", errors="replace", timeout=timeout,
+                         env=env)
 
 
 def assert_smoke(model: str, arch: str, binaries, ngl: str = "0"):
@@ -87,6 +95,20 @@ def test_tiny_gpu_smoke(tmp_path, binaries, fixture, arch):
     if r.returncode != 0 or ("cuda" not in out and "metal" not in out):
         pytest.skip("GPU backend/device unavailable")
     assert_smoke(model, arch, binaries, ngl="-1")
+
+
+def test_dump_tool_tokens_and_logits(tmp_path, binaries):
+    make = gguf_tiny.TINY_BUILDERS["llama"]
+    model = make(str(tmp_path / "llama.gguf"))
+    r = run([str(TESTBIN), "-m", model, "-ngl", "0", "-c", "128",
+             "-ub", "16", "-n", "2", "-i", "Hello", "--dump-tokens",
+             "--dump-logits", "--logits-top", "4", "--dump-text"], timeout=120)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert any(line.startswith("prompt_tokens: ") for line in lines)
+    assert any(line.startswith("generated_tokens: ") for line in lines)
+    assert sum(1 for line in lines if line.startswith("logit ")) == 4
+    assert any(line.startswith("text: ") for line in lines)
 
 
 def test_unknown_architecture_rejected(tmp_path, binaries):
