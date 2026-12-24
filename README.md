@@ -403,6 +403,7 @@ Benchmark results on a consumer desktop (12 threads, context 4096, 128 generated
     - minunit.h
     - test_pthreads.c — Thread pool tests
     - test_qwen25.c   — Qwen2 integration tests
+    - test_qwen35.c   — Qwen3.5 integration tests
     - test_utils.c    — Utility function tests
     - test_gpu.c      — GPU backend tests (`GPU=1 make check`)
     - test_metal.c    — Metal backend tests (`METAL=1 make check`)
