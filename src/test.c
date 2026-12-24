@@ -45,13 +45,13 @@ static void usage(FILE *file, int code) {
     fprintf(file, "  -n  | --tokens          <int>     Greedy tokens to generate (default 16)\n");
     fprintf(file, "  -T  | --threads         <int>     Thread count (default CPU cores)\n");
     fprintf(file, "  -ngl| --n-gpu-layers    <int>     GPU layers (-1=auto, 0=CPU)\n");
-    fprintf(file, "  -nt | --no-thinking               Disable thinking prompt block\n");
-    fprintf(file, "      | --ignore-eos                Do not stop generation at EOS\n");
-    fprintf(file, "      | --dump-tokens               Print prompt and generated token ids\n");
-    fprintf(file, "      | --dump-logits               Print top logits from the final prompt position\n");
+    fprintf(file, "  -nt | --no-thinking     <none>    Disable thinking prompt block\n");
+    fprintf(file, "      | --ignore-eos      <none>    Do not stop generation at EOS\n");
+    fprintf(file, "      | --dump-tokens     <none>    Print prompt and generated token ids\n");
+    fprintf(file, "      | --dump-logits     <none>    Print top logits from the final prompt position\n");
     fprintf(file, "      | --logits-top      <int>     Number of logits to print (default 10, 0=all)\n");
-    fprintf(file, "      | --dump-text                 Print decoded generated text\n");
-    fprintf(file, "  -h  | --help                      Show this help\n");
+    fprintf(file, "      | --dump-text       <none>    Print decoded generated text\n");
+    fprintf(file, "  -h  | --help            <none>    Show this help\n");
     exit(code);
 }
 
